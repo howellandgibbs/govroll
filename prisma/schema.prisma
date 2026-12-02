@@ -288,6 +288,39 @@ model IngestCursor {
   updatedAt DateTime @updatedAt
 }
 
+// Runtime state of each job the /api/cron/tick dispatcher runs. The schedule
+// itself is code (src/lib/cron-schedule.ts); a job's row appears the first
+// time the tick claims it. The row named "tick" is the dispatcher's own
+// heartbeat, which ingest-health checks.
+model CronJob {
+  name                String    @id
+  // Schedule slot of the most recently claimed run. A job is due once the
+  // current slot is newer than this, so a run missed while the tick was down
+  // happens once when it comes back, never once per missed slot.
+  lastSlotAt          DateTime?
+  // A claimed run holds the job until this time (cleared when it finishes),
+  // so a run that outlives its tick can't overlap the next one.
+  leaseUntil          DateTime?
+  lastStartedAt       DateTime?
+  lastFinishedAt      DateTime?
+  lastSuccessAt       DateTime?
+  // "ok" (2xx), "error" (non-2xx or thrown) or "timeout" (still running when
+  // the tick had to answer).
+  lastStatus          String?
+  lastHttpStatus      Int?
+  lastDurationMs      Int?
+  // First 2,000 characters of the last response body or error.
+  lastResponse        String?
+  consecutiveFailures Int       @default(0)
+  // Seconds spent running during the UTC calendar month that starts at
+  // periodStart. On the "tick" row this is the cron fleet's share of Cloud
+  // Run's billable instance time (request-based billing charges while a
+  // request is in flight).
+  periodStart         DateTime?
+  periodBusySeconds   Float     @default(0)
+  updatedAt           DateTime  @updatedAt
+}
+
 // One row per BillTextVersion that is currently (or has recently been) having
 // its AI change-summary generated. Acts as a lightweight queue / dedupe so
 // multiple viewers of the same bill don't double-spend on generation, and so

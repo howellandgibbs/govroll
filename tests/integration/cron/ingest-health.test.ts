@@ -4,10 +4,19 @@ import { getTestPrisma } from "../db";
 import { seedBill, seedRepresentative } from "../fixtures";
 import { invokeCron } from "../invoke";
 
+// The 5-minute tick's heartbeat: without a fresh one, "the scheduler is down"
+// is itself a breach.
+async function seedFreshTick() {
+  await getTestPrisma().cronJob.create({
+    data: { name: "tick", lastStartedAt: new Date() },
+  });
+}
+
 // Both cursor-based crons must look fresh, or their absence/staleness is itself
-// a breach. Helper seeds them at `now()`.
+// a breach. Helper seeds them at `now()`, along with the tick's heartbeat.
 async function seedFreshCursors() {
   const db = getTestPrisma();
+  await seedFreshTick();
   await db.ingestCursor.create({
     data: { key: "fetch-bills", cursor: new Date() },
   });
@@ -37,6 +46,7 @@ describe("GET /api/cron/ingest-health", () => {
   });
 
   it("flags a missing cursor as never-run", async () => {
+    await seedFreshTick();
     // fetch-votes-senate has no row at all.
     await getTestPrisma().ingestCursor.createMany({
       data: [
@@ -226,6 +236,122 @@ describe("GET /api/cron/ingest-health", () => {
       const body = await res.json();
       expect(body.healthy).toBe(true);
       expect(body.breaches).toEqual([]);
+    });
+  });
+
+  describe("the scheduler", () => {
+    it("flags a tick that has never run", async () => {
+      await getTestPrisma().ingestCursor.createMany({
+        data: [
+          { key: "fetch-bills", cursor: new Date() },
+          { key: "fetch-votes-house", cursor: new Date() },
+          { key: "fetch-votes-senate", cursor: new Date() },
+        ],
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(false);
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("cron-tick");
+      expect(body.breaches[0].detail).toContain("never run");
+    });
+
+    it("flags a scheduled job that has stopped succeeding", async () => {
+      await seedFreshCursors();
+      await getTestPrisma().cronJob.create({
+        data: {
+          name: "backfill-bill-actions",
+          lastStartedAt: new Date(),
+          lastSuccessAt: new Date(Date.now() - 8 * 3_600_000),
+          lastStatus: "error",
+          lastHttpStatus: 500,
+          lastResponse: '{"ok":false,"error":"boom"}',
+          consecutiveFailures: 8,
+        },
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(false);
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("backfill-bill-actions job");
+      expect(body.breaches[0].detail).toContain("boom");
+    });
+  });
+
+  describe("bill status after a passing vote", () => {
+    async function rollCall(
+      billId: number,
+      opts: { yea: number; nay: number; hoursAgo: number; category?: string },
+    ) {
+      const votedAt = new Date(Date.now() - opts.hoursAgo * 3_600_000);
+      const ballots = [
+        ...Array(opts.yea).fill("Yea"),
+        ...Array(opts.nay).fill("Nay"),
+      ];
+      for (const vote of ballots) {
+        const member = await seedRepresentative();
+        await getTestPrisma().representativeVote.create({
+          data: {
+            representativeId: member.id,
+            billId,
+            vote,
+            rollCallNumber: 333,
+            chamber: "house",
+            votedAt,
+            category: opts.category ?? "passage",
+          },
+        });
+      }
+    }
+
+    function seedQuietBill(overrides: Parameters<typeof seedBill>[0] = {}) {
+      return seedBill({
+        billId: "house_bill-185-119",
+        currentStatus: "introduced",
+        currentStatusDate: new Date("2025-01-03"),
+        lastMetadataRefreshAt: new Date(),
+        ...overrides,
+      });
+    }
+
+    it("flags a bill the House passed hours ago that still shows introduced", async () => {
+      await seedFreshCursors();
+      const bill = await seedQuietBill();
+      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 16 });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(false);
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("bill-status");
+      expect(body.breaches[0].detail).toContain(
+        "house_bill-185-119 (House roll 333, 5–1",
+      );
+    });
+
+    it("stays healthy once the status caught up", async () => {
+      await seedFreshCursors();
+      const bill = await seedQuietBill({
+        currentStatus: "pass_over_house",
+        currentStatusDate: new Date(Date.now() - 16 * 3_600_000),
+      });
+      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 16 });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
+    });
+
+    it("stays healthy when the vote failed", async () => {
+      await seedFreshCursors();
+      const bill = await seedQuietBill();
+      await rollCall(bill.id, {
+        yea: 3,
+        nay: 2,
+        hoursAgo: 16,
+        category: "passage_suspension",
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
     });
   });
 });
