@@ -30,17 +30,27 @@
  *      day and a half later. Only votes that actually happened are checked, so
  *      a weekend or a recess (no votes) can't trip it.
  *
+ *   4. The scheduler itself: the 5-minute /api/cron/tick stopping (pg_cron,
+ *      pg_net or the site down), or a job that keeps failing or timing out
+ *      inside it. Caught from the CronJob table the tick writes. A tick can't
+ *      notice its own absence, so GitHub still runs this check on its own
+ *      (unreliable) schedule as the outside backstop.
+ *
+ *   5. The site showing the wrong thing even though every job ran: a bill
+ *      whose chamber passed it in a recorded vote still shows an earlier
+ *      status hours later. That's the outcome the whole pipeline exists for,
+ *      checked directly instead of inferred from cursors (the H.R. 185 miss on
+ *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours).
+ *
  * This module is pure so it can be unit-tested without a DB; the route gathers
  * the signals and does the alerting.
  */
 
 /** Hours a cursor's `updatedAt` may lag `now()` before we treat the cron as
- *  stuck. Sized to GitHub's real cadence, not the schedule: in Oct 2026 GitHub
- *  Actions started only about a quarter of the scheduled runs, so every cron
- *  ran about every 5h whatever its schedule, with gaps of up to 8.8h (Oct
- *  13–27). 12h clears the worst of those, so a late or dropped run (or a
- *  transient quota stop that resumes next run) never trips it — only a
- *  genuine stall does. A run that fails outright alerts on its own. */
+ *  stuck. Sized in Oct 2026 for GitHub's real cadence (it ran each cron about
+ *  every 5h, with gaps up to 8.8h); the 5-minute tick now runs them on
+ *  schedule, so 12h is several missed runs plus a transient quota stop or
+ *  two, never a single late one. A run that fails outright alerts on its own. */
 export const CURSOR_STALE_HOURS: Record<string, number> = {
   // Scheduled every 3h.
   "fetch-bills": 12,
@@ -51,10 +61,9 @@ export const CURSOR_STALE_HOURS: Record<string, number> = {
 };
 
 /** Hours a rotating backfill's newest progress stamp may lag before we treat
- *  it as silently stalled (running but not advancing). The stamp moves only
- *  when GitHub runs the cron, so it needs the same headroom as the cursors:
- *  15 of 75 gaps between refresh-bill-metadata runs (Oct 13–27) were longer
- *  than 6h, and a 6h limit paged on 2026-10-27 with nothing wrong. */
+ *  it as silently stalled (running but not advancing). Same headroom as the
+ *  cursors: under GitHub's Oct 2026 cadence a 6h limit paged with nothing
+ *  wrong (2026-10-27). refresh-bill-metadata now runs every 2h on the tick. */
 export const BACKFILL_STALE_HOURS = 12;
 
 export interface CursorSignal {
@@ -256,4 +265,248 @@ export function evaluateSenateVotes(input: SenateVoteInput): HealthBreach[] {
       detail: `${list.length} Senate roll call${list.length === 1 ? "" : "s"} Congress.gov recorded still not stored ${SENATE_VOTE_GRACE_HOURS}h after the day ${list.length === 1 ? "it was" : "they were"} cast: ${named.join(", ")} — the Senate vote source stopped publishing, or fetch-votes can't read it`,
     },
   ];
+}
+
+// ---------------------------------------------------------------------------
+// The scheduler: the 5-minute tick and the jobs it runs (CronJob table).
+// ---------------------------------------------------------------------------
+
+/** Minutes without a tick before the scheduler counts as down. It runs every
+ *  5 minutes. Inside a tick this check is always fresh, so in practice it
+ *  fires from GitHub's own ingest-health run, the outside backstop. */
+export const TICK_STALE_MINUTES = 30;
+
+/**
+ * One breach when the tick hasn't started in TICK_STALE_MINUTES, or has never
+ * run (`lastTickAt` null: no "tick" CronJob row, so pg_cron was never set up
+ * or has never reached the site).
+ */
+export function evaluateScheduler(
+  now: Date,
+  lastTickAt: Date | null,
+): HealthBreach[] {
+  if (!lastTickAt) {
+    return [
+      {
+        pipeline: "cron-tick",
+        detail:
+          "the /api/cron/tick dispatcher has never run, so no scheduled job is running — set up pg_cron (scripts/setup-cron-tick.sql)",
+      },
+    ];
+  }
+  const minutes = (now.getTime() - lastTickAt.getTime()) / 60_000;
+  if (minutes <= TICK_STALE_MINUTES) return [];
+  return [
+    {
+      pipeline: "cron-tick",
+      detail: `the 5-minute /api/cron/tick hasn't run in ${formatHours(minutes / 60)} (limit ${TICK_STALE_MINUTES}m), so no scheduled job is running — check pg_cron (cron.job_run_details) and pg_net (net._http_response) on Supabase, and that the site is serving`,
+    },
+  ];
+}
+
+/** A scheduled job's CronJob row, joined with its schedule. */
+export interface CronJobSignal {
+  name: string;
+  everyMinutes: number;
+  lastStartedAt: Date | null;
+  lastSuccessAt: Date | null;
+  lastStatus: string | null;
+  consecutiveFailures: number;
+  lastResponse: string | null;
+}
+
+/** A job breaches after this many of its own periods without a success… */
+export const JOB_STALE_PERIODS = 4;
+/** …and never sooner than this, so one or two failed hourly runs (a
+ *  Congress.gov blip) don't page. Failures already email from the route. */
+export const JOB_STALE_MIN_HOURS = 6;
+
+export function jobStaleLimitHours(everyMinutes: number): number {
+  return Math.max(JOB_STALE_MIN_HOURS, (JOB_STALE_PERIODS * everyMinutes) / 60);
+}
+
+/**
+ * One breach per job that hasn't succeeded within jobStaleLimitHours. This
+ * catches what the routes' own error emails can't: runs that time out, a job
+ * the tick never gets to (its lease stuck), a handler missing from the map.
+ * A job with no runs yet is skipped; the scheduler check covers a dead tick.
+ */
+export function evaluateCronJobs(
+  now: Date,
+  jobs: readonly CronJobSignal[],
+): HealthBreach[] {
+  const breaches: HealthBreach[] = [];
+  for (const j of jobs) {
+    if (!j.lastStartedAt) continue;
+    const limit = jobStaleLimitHours(j.everyMinutes);
+    const last = j.lastStatus
+      ? `; last run ${j.lastStatus}${j.lastResponse ? `: ${oneLine(j.lastResponse, 160)}` : ""}`
+      : "";
+    if (j.lastSuccessAt) {
+      const age = (now.getTime() - j.lastSuccessAt.getTime()) / MS_PER_HOUR;
+      if (age > limit) {
+        breaches.push({
+          pipeline: `${j.name} job`,
+          detail: `no successful run in ${formatHours(age)} (limit ${limit}h)${last}`,
+        });
+      }
+    } else if (j.consecutiveFailures >= JOB_STALE_PERIODS) {
+      breaches.push({
+        pipeline: `${j.name} job`,
+        detail: `has never succeeded (${j.consecutiveFailures} failed runs)${last}`,
+      });
+    }
+  }
+  return breaches;
+}
+
+/** The cron fleet's monthly budget of busy seconds: 40% of the 180,000
+ *  vCPU-seconds Cloud Run gives free each month (1 vCPU per instance, and the
+ *  free tier is shared by every project on the billing account). The billing
+ *  kill switch stops the whole site at the first cent, so a schedule change
+ *  that drifts toward the free tier must page long before it gets there. */
+export const CRON_BUSY_BUDGET_SECONDS = 72_000;
+
+/**
+ * One breach when the tick's busy seconds so far this month project past
+ * CRON_BUSY_BUDGET_SECONDS by month end. Waits a day into the month so one
+ * long catch-up tick can't dominate the projection.
+ */
+export function evaluateCronBudget(
+  now: Date,
+  periodStart: Date | null,
+  busySeconds: number,
+): HealthBreach[] {
+  if (!periodStart) return [];
+  const monthStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  if (periodStart.getTime() !== monthStartMs) return [];
+  const elapsedDays = (now.getTime() - monthStartMs) / MS_PER_DAY;
+  if (elapsedDays < 1) return [];
+  const monthDays =
+    (Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) - monthStartMs) /
+    MS_PER_DAY;
+  const projected = (busySeconds / elapsedDays) * monthDays;
+  if (projected <= CRON_BUSY_BUDGET_SECONDS) return [];
+  return [
+    {
+      pipeline: "cron-budget",
+      detail: `scheduled jobs have kept Cloud Run busy ${Math.round(busySeconds)}s this month, on pace for ${Math.round(projected)}s against a ${CRON_BUSY_BUDGET_SECONDS}s budget (the free tier is 180,000s and the billing kill switch stops the site past it) — slow the schedule in src/lib/cron-schedule.ts`,
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// The outcome: bill status after a passing vote.
+// ---------------------------------------------------------------------------
+
+/** Statuses a passing passage vote should move a bill past. The same list as
+ *  backfill-bill-actions' priority pass, which is what heals them. */
+export const PRE_PASSAGE_STATUSES = [
+  "introduced",
+  "reported",
+  "pass_over_house",
+  "pass_over_senate",
+  "passed_house",
+  "passed_senate",
+] as const;
+
+/** RepresentativeVote categories that decide a bill's passage. */
+export const PASSAGE_VOTE_CATEGORIES = [
+  "passage",
+  "passage_suspension",
+  "veto_override",
+] as const;
+
+/** Hours after a passing vote that the bill may still show an earlier
+ *  status. The tick heals it within the hour once Congress.gov lists the
+ *  action; Congress.gov usually does so the same day. */
+export const STATUS_LAG_HOURS = 12;
+
+/** Votes older than this aren't checked: a gap that old is a backfill job,
+ *  and without the bound one anomaly would page forever. */
+export const STATUS_LAG_LOOKBACK_DAYS = 14;
+
+/** One roll call on a bill whose status is in PRE_PASSAGE_STATUSES and older
+ *  than the vote, with its tally. */
+export interface PassageVoteSignal {
+  billId: string;
+  currentStatus: string;
+  lastActionRefreshAt: Date | null;
+  chamber: string | null;
+  rollCallNumber: number | null;
+  category: string;
+  votedAt: Date;
+  yea: number;
+  nay: number;
+}
+
+/**
+ * Whether a roll call carried, from its tally: a simple majority for passage,
+ * two-thirds of those voting for suspension and veto overrides. A tie counts
+ * as failed (a Vice President's tie-break isn't in the tally), so it can only
+ * miss a breach, never invent one.
+ */
+export function rollCallPassed(
+  category: string,
+  yea: number,
+  nay: number,
+): boolean {
+  if (yea + nay === 0) return false;
+  if (category === "passage") return yea > nay;
+  return yea * 3 >= (yea + nay) * 2;
+}
+
+/**
+ * One breach listing the bills whose chamber passed them in a recorded vote
+ * more than STATUS_LAG_HOURS ago (within the lookback) but whose status still
+ * predates that vote. Failed votes are ignored: a failed suspension leaves the
+ * status where it was, correctly.
+ */
+export function evaluateBillStatusLag(
+  now: Date,
+  votes: readonly PassageVoteSignal[],
+): HealthBreach[] {
+  const oldest = now.getTime() - STATUS_LAG_LOOKBACK_DAYS * MS_PER_DAY;
+  const dueBy = now.getTime() - STATUS_LAG_HOURS * MS_PER_HOUR;
+  const latestByBill = new Map<string, PassageVoteSignal>();
+  for (const v of votes) {
+    const t = v.votedAt.getTime();
+    if (t < oldest || t > dueBy) continue;
+    if (!rollCallPassed(v.category, v.yea, v.nay)) continue;
+    const seen = latestByBill.get(v.billId);
+    if (!seen || seen.votedAt.getTime() < t) latestByBill.set(v.billId, v);
+  }
+  if (latestByBill.size === 0) return [];
+
+  const list = [...latestByBill.values()].sort(
+    (a, b) => a.votedAt.getTime() - b.votedAt.getTime(),
+  );
+  const hoursAgo = (d: Date) => (now.getTime() - d.getTime()) / MS_PER_HOUR;
+  const named = list.slice(0, MAX_LISTED).map((v) => {
+    const chamber = v.chamber
+      ? v.chamber[0].toUpperCase() + v.chamber.slice(1)
+      : "A chamber";
+    const roll = v.rollCallNumber != null ? ` roll ${v.rollCallNumber},` : "";
+    const refreshed = v.lastActionRefreshAt
+      ? `actions last refreshed ${formatHours(hoursAgo(v.lastActionRefreshAt))} ago`
+      : "actions never refreshed";
+    return `${v.billId} (${chamber}${roll} ${v.yea}–${v.nay}, ${formatHours(hoursAgo(v.votedAt))} ago; status still "${v.currentStatus}", ${refreshed})`;
+  });
+  if (list.length > MAX_LISTED) named.push(`+${list.length - MAX_LISTED} more`);
+  const n = list.length;
+  return [
+    {
+      pipeline: "bill-status",
+      detail: `${n} bill${n === 1 ? "" : "s"} still show${n === 1 ? "s" : ""} an earlier status more than ${STATUS_LAG_HOURS}h after a passing vote: ${named.join(", ")} — backfill-bill-actions isn't reaching ${n === 1 ? "it" : "them"}, Congress.gov hasn't listed the action yet, or reconcileStatus can't read it`,
+    },
+  ];
+}
+
+function formatHours(hours: number): string {
+  return hours < 1 ? `${Math.round(hours * 60)}m` : `${hours.toFixed(1)}h`;
+}
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }

@@ -3,8 +3,63 @@ import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/backfill-bill-actions/route";
 import { server } from "../msw-server";
 import { getTestPrisma } from "../db";
-import { seedBill } from "../fixtures";
+import { seedBill, seedRepresentative } from "../fixtures";
 import { invokeCron } from "../invoke";
+
+const ACTIONS_URL = "https://api.congress.gov/v3/bill/119/hr/185/actions";
+
+const action = (
+  actionDate: string,
+  text: string,
+  chamber = "House floor actions",
+) => ({
+  actionDate,
+  text,
+  type: "Floor",
+  sourceSystem: { name: chamber },
+});
+
+const INTRODUCED = action(
+  "2025-01-03",
+  "Introduced in House",
+  "House floor actions",
+);
+const PASSED = action(
+  "2026-12-01",
+  "On passage Passed by the Yeas and Nays: 419 - 4 (Roll no. 333).",
+);
+const RECEIVED = action("2026-12-02", "Received in the Senate.", "Senate");
+
+function serveActions(actions: unknown[]) {
+  server.use(
+    http.get(ACTIONS_URL, () =>
+      HttpResponse.json({ actions, pagination: { count: actions.length } }),
+    ),
+  );
+}
+
+/** H.R. 185 the morning after the vote: roll call linked, status stale. */
+async function seedPassedButStale() {
+  const bill = await seedBill({
+    billId: "house_bill-185-119",
+    billType: "house_bill",
+    currentStatus: "introduced",
+    currentStatusDate: new Date("2025-01-03"),
+  });
+  const member = await seedRepresentative();
+  await getTestPrisma().representativeVote.create({
+    data: {
+      representativeId: member.id,
+      billId: bill.id,
+      vote: "Yea",
+      rollCallNumber: 333,
+      chamber: "house",
+      votedAt: new Date("2026-12-01T23:01:00Z"),
+      category: "passage",
+    },
+  });
+  return bill;
+}
 
 describe("GET /api/cron/backfill-bill-actions", () => {
   it("rejects missing auth", async () => {
@@ -626,5 +681,60 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       where: { id: bill.id },
     });
     expect(after?.lastActionRefreshAt).toBeNull();
+  });
+
+  it("heals a bill whose passage vote is linked but whose status is stale", async () => {
+    const bill = await seedPassedButStale();
+    serveActions([RECEIVED, PASSED, INTRODUCED]);
+
+    const res = await invokeCron(GET);
+    expect(res.status).toBe(200);
+
+    const after = await getTestPrisma().bill.findUniqueOrThrow({
+      where: { id: bill.id },
+    });
+    expect(after.currentStatus).toBe("pass_over_house");
+    expect(after.lastActionRefreshAt).not.toBeNull();
+    // A status change clears the watermark so compute-momentum re-tiers it first.
+    expect(after.momentumComputedAt).toBeNull();
+    expect(
+      await getTestPrisma().billAction.count({ where: { billId: bill.id } }),
+    ).toBe(3);
+  });
+
+  it("adds only the actions it doesn't already have", async () => {
+    const bill = await seedPassedButStale();
+    const db = getTestPrisma();
+    await db.billAction.createMany({
+      data: [INTRODUCED, PASSED].map((a) => ({
+        billId: bill.id,
+        actionDate: new Date(a.actionDate),
+        chamber: "House",
+        text: a.text,
+        actionType: "Floor",
+      })),
+    });
+    const before = await db.billAction.findMany({
+      where: { billId: bill.id },
+      select: { id: true },
+    });
+    // Congress.gov sometimes lists the same action twice.
+    serveActions([RECEIVED, RECEIVED, PASSED, INTRODUCED]);
+
+    const res = await invokeCron(GET);
+    expect(res.status).toBe(200);
+
+    const rows = await db.billAction.findMany({
+      where: { billId: bill.id },
+      orderBy: { actionDate: "asc" },
+    });
+    expect(rows.map((r) => r.text)).toEqual([
+      INTRODUCED.text,
+      PASSED.text,
+      RECEIVED.text,
+    ]);
+    // The stored rows are the same rows, untouched.
+    expect(rows.slice(0, 2).map((r) => r.id)).toEqual(before.map((b) => b.id));
+    expect(rows[2].chamber).toBe("Senate");
   });
 });

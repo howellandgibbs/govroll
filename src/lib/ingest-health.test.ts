@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   BACKFILL_STALE_HOURS,
+  CRON_BUSY_BUDGET_SECONDS,
   CURSOR_STALE_HOURS,
+  evaluateBillStatusLag,
+  evaluateCronBudget,
+  evaluateCronJobs,
   evaluateIngestHealth,
+  evaluateScheduler,
   evaluateSenateVotes,
+  jobStaleLimitHours,
+  rollCallPassed,
   senateRollCallNumber,
+  type CronJobSignal,
+  type PassageVoteSignal,
 } from "./ingest-health";
 
 const NOW = new Date("2026-06-16T12:00:00Z");
@@ -339,5 +348,220 @@ describe("evaluateSenateVotes", () => {
       "#184 on 2026-06-11 (senate_bill-184-119), +2 more",
     );
     expect(detail).not.toContain("#186");
+  });
+});
+
+describe("evaluateScheduler", () => {
+  it("is quiet while the tick runs every few minutes", () => {
+    expect(evaluateScheduler(NOW, hoursAgo(0.1))).toEqual([]);
+  });
+
+  it("flags a tick that has stopped for over 30 minutes", () => {
+    const breaches = evaluateScheduler(NOW, hoursAgo(0.75));
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("cron-tick");
+    expect(breaches[0].detail).toContain("hasn't run in 45m");
+  });
+
+  it("flags a tick that has never run (pg_cron not set up)", () => {
+    const breaches = evaluateScheduler(NOW, null);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].detail).toContain("never run");
+    expect(breaches[0].detail).toContain("setup-cron-tick.sql");
+  });
+});
+
+describe("evaluateCronJobs", () => {
+  const job = (overrides: Partial<CronJobSignal>): CronJobSignal => ({
+    name: "fetch-votes",
+    everyMinutes: 60,
+    lastStartedAt: hoursAgo(0.5),
+    lastSuccessAt: hoursAgo(0.5),
+    lastStatus: "ok",
+    consecutiveFailures: 0,
+    lastResponse: '{"ok":true}',
+    ...overrides,
+  });
+
+  it("gives hourly jobs 6h and slower jobs four of their periods", () => {
+    expect(jobStaleLimitHours(30)).toBe(6);
+    expect(jobStaleLimitHours(60)).toBe(6);
+    expect(jobStaleLimitHours(180)).toBe(12);
+    expect(jobStaleLimitHours(1440)).toBe(96);
+  });
+
+  it("is quiet for a job that succeeded recently", () => {
+    expect(evaluateCronJobs(NOW, [job({})])).toEqual([]);
+  });
+
+  it("rides out a few failed hourly runs", () => {
+    const failing = job({
+      lastStartedAt: hoursAgo(0.1),
+      lastSuccessAt: hoursAgo(4),
+      lastStatus: "error",
+      consecutiveFailures: 4,
+    });
+    expect(evaluateCronJobs(NOW, [failing])).toEqual([]);
+  });
+
+  it("flags a job with no success past its limit, with the last outcome", () => {
+    const stuck = job({
+      name: "backfill-bill-actions",
+      lastStartedAt: hoursAgo(0.1),
+      lastSuccessAt: hoursAgo(7),
+      lastStatus: "timeout",
+      consecutiveFailures: 7,
+      lastResponse: "still running when the tick had to answer (285s budget)",
+    });
+    const breaches = evaluateCronJobs(NOW, [stuck]);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("backfill-bill-actions job");
+    expect(breaches[0].detail).toContain(
+      "no successful run in 7.0h (limit 6h)",
+    );
+    expect(breaches[0].detail).toContain("last run timeout: still running");
+  });
+
+  it("flags a job that has never succeeded after four tries", () => {
+    const never = job({
+      lastSuccessAt: null,
+      consecutiveFailures: 4,
+      lastStatus: "error",
+    });
+    expect(evaluateCronJobs(NOW, [never])[0].detail).toContain(
+      "has never succeeded (4 failed runs)",
+    );
+    expect(
+      evaluateCronJobs(NOW, [
+        job({ lastSuccessAt: null, consecutiveFailures: 3 }),
+      ]),
+    ).toEqual([]);
+  });
+
+  it("skips a job the tick hasn't started yet", () => {
+    expect(
+      evaluateCronJobs(NOW, [
+        job({ lastStartedAt: null, lastSuccessAt: null }),
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe("evaluateCronBudget", () => {
+  const DEC = new Date("2026-12-01T00:00:00Z");
+
+  it("waits a day into the month before projecting", () => {
+    expect(
+      evaluateCronBudget(new Date("2026-12-01T20:00:00Z"), DEC, 50_000),
+    ).toEqual([]);
+  });
+
+  it("is quiet on pace for the budget", () => {
+    // 10 days in, 20,000s busy → 62,000s by Dec 31.
+    expect(
+      evaluateCronBudget(new Date("2026-12-11T00:00:00Z"), DEC, 20_000),
+    ).toEqual([]);
+  });
+
+  it("flags a month on pace past the budget", () => {
+    // 10 days in, 25,000s busy → 77,500s by Dec 31.
+    const breaches = evaluateCronBudget(
+      new Date("2026-12-11T00:00:00Z"),
+      DEC,
+      25_000,
+    );
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("cron-budget");
+    expect(breaches[0].detail).toContain("on pace for 77500s");
+    expect(breaches[0].detail).toContain(`${CRON_BUSY_BUDGET_SECONDS}s budget`);
+  });
+
+  it("ignores a count left over from last month", () => {
+    expect(
+      evaluateCronBudget(
+        new Date("2026-12-11T00:00:00Z"),
+        new Date("2026-11-01T00:00:00Z"),
+        999_999,
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("rollCallPassed", () => {
+  it("needs a majority to pass", () => {
+    expect(rollCallPassed("passage", 419, 4)).toBe(true);
+    expect(rollCallPassed("passage", 48, 51)).toBe(false);
+    expect(rollCallPassed("passage", 50, 50)).toBe(false);
+  });
+
+  it("needs two-thirds to suspend the rules or override a veto", () => {
+    expect(rollCallPassed("passage_suspension", 212, 206)).toBe(false);
+    expect(rollCallPassed("passage_suspension", 290, 145)).toBe(true);
+    expect(rollCallPassed("veto_override", 66, 34)).toBe(false);
+    expect(rollCallPassed("veto_override", 67, 33)).toBe(true);
+  });
+
+  it("treats a roll call with no yeas or nays as failed", () => {
+    expect(rollCallPassed("passage", 0, 0)).toBe(false);
+  });
+});
+
+describe("evaluateBillStatusLag", () => {
+  const vote = (overrides: Partial<PassageVoteSignal>): PassageVoteSignal => ({
+    billId: "house_bill-185-119",
+    currentStatus: "introduced",
+    lastActionRefreshAt: hoursAgo(18),
+    chamber: "house",
+    rollCallNumber: 333,
+    category: "passage",
+    votedAt: hoursAgo(16.5),
+    yea: 419,
+    nay: 4,
+    ...overrides,
+  });
+
+  it("flags a bill still showing an earlier status hours after it passed", () => {
+    const breaches = evaluateBillStatusLag(NOW, [vote({})]);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("bill-status");
+    expect(breaches[0].detail).toContain(
+      'house_bill-185-119 (House roll 333, 419–4, 16.5h ago; status still "introduced", actions last refreshed 18.0h ago)',
+    );
+  });
+
+  it("gives the pipeline 12 hours", () => {
+    expect(
+      evaluateBillStatusLag(NOW, [vote({ votedAt: hoursAgo(11) })]),
+    ).toEqual([]);
+  });
+
+  it("ignores votes that failed", () => {
+    expect(
+      evaluateBillStatusLag(NOW, [
+        vote({ category: "passage_suspension", yea: 212, nay: 206 }),
+        vote({
+          billId: "house_concurrent_resolution-93-119",
+          chamber: "senate",
+          yea: 48,
+          nay: 51,
+        }),
+      ]),
+    ).toEqual([]);
+  });
+
+  it("ignores votes older than the lookback", () => {
+    expect(
+      evaluateBillStatusLag(NOW, [vote({ votedAt: hoursAgo(24 * 15) })]),
+    ).toEqual([]);
+  });
+
+  it("lists each bill once, by its latest passing vote", () => {
+    const breaches = evaluateBillStatusLag(NOW, [
+      vote({ rollCallNumber: 300, votedAt: hoursAgo(40) }),
+      vote({ rollCallNumber: 333 }),
+    ]);
+    expect(breaches[0].detail).toMatch(/^1 bill still shows/);
+    expect(breaches[0].detail).toContain("roll 333");
+    expect(breaches[0].detail).not.toContain("roll 300");
   });
 });

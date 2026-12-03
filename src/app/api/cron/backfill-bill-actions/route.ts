@@ -6,6 +6,10 @@ import { fetchBillActions, isQuotaError } from "@/lib/congress-api";
 import { parseBillId } from "@/lib/parse-bill-id";
 import { reconcileStatus } from "@/lib/reconcile-bill-status";
 import { reportError } from "@/lib/error-reporting";
+import {
+  PASSAGE_VOTE_CATEGORIES,
+  PRE_PASSAGE_STATUSES,
+} from "@/lib/ingest-health";
 
 /**
  * GET /api/cron/backfill-bill-actions
@@ -116,10 +120,7 @@ export async function GET(request: Request) {
     SELECT b.id, b."billId", b."billType", b."currentStatus",
            b."currentStatusDate", b."latestActionText", b."latestActionDate"
     FROM "Bill" b
-    WHERE b."currentStatus" IN (
-      'introduced', 'reported', 'pass_over_house', 'pass_over_senate',
-      'passed_house', 'passed_senate'
-    )
+    WHERE b."currentStatus" IN (${Prisma.join(PRE_PASSAGE_STATUSES)})
       AND (
         b."lastActionRefreshAt" IS NULL
         OR b."lastActionRefreshAt" < ${cooldownCutoff}
@@ -127,7 +128,7 @@ export async function GET(request: Request) {
       AND EXISTS (
         SELECT 1 FROM "RepresentativeVote" rv
         WHERE rv."billId" = b.id
-          AND rv.category IN ('passage', 'passage_suspension', 'veto_override')
+          AND rv.category IN (${Prisma.join(PASSAGE_VOTE_CATEGORIES)})
           AND rv."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
       )
     ORDER BY b."lastActionRefreshAt" ASC NULLS FIRST, b."currentStatusDate" ASC
@@ -274,27 +275,34 @@ export async function GET(request: Request) {
         seen.add(key);
         return true;
       });
-      await Promise.all(
-        uniqueActions.map((a) =>
-          prisma.billAction.upsert({
-            where: {
-              billId_actionDate_text: {
-                billId: b.id,
-                actionDate: new Date(a.actionDate),
-                text: a.text,
-              },
-            },
-            update: {},
-            create: {
-              billId: b.id,
-              actionDate: new Date(a.actionDate),
-              chamber: a.chamber,
-              text: a.text,
-              actionType: a.type,
-            },
-          }),
-        ),
+      // Insert only the actions we don't have. Most of a bill's history is
+      // already stored, and every byte this sends to the database counts
+      // against Cloud Run's 1 GB free egress, so one read (inbound, free) plus
+      // one insert of the new rows replaces an upsert per action, which
+      // re-sent the whole history on every refresh. skipDuplicates covers a
+      // concurrent refresh of the same bill.
+      const stored = await prisma.billAction.findMany({
+        where: { billId: b.id },
+        select: { actionDate: true, text: true },
+      });
+      const have = new Set(
+        stored.map((s) => `${s.actionDate.getTime()}::${s.text}`),
       );
+      const fresh = uniqueActions.filter(
+        (a) => !have.has(`${new Date(a.actionDate).getTime()}::${a.text}`),
+      );
+      if (fresh.length > 0) {
+        await prisma.billAction.createMany({
+          data: fresh.map((a) => ({
+            billId: b.id,
+            actionDate: new Date(a.actionDate),
+            chamber: a.chamber,
+            text: a.text,
+            actionType: a.type,
+          })),
+          skipDuplicates: true,
+        });
+      }
 
       // Reconcile currentStatus + latest action against what
       // congress.gov now shows. The reconcile function returns null

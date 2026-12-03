@@ -1,17 +1,28 @@
 import { NextResponse } from "next/server";
 import { timingSafeEqualStr } from "@/lib/timing-safe-equal";
 import { prisma } from "@/lib/prisma";
+import { Prisma } from "@/generated/prisma/client";
 import { reportError } from "@/lib/error-reporting";
+import { CRON_JOBS, TICK_ROW } from "@/lib/cron-schedule";
 import {
   evaluateIngestHealth,
   evaluateSenateVotes,
+  evaluateScheduler,
+  evaluateCronJobs,
+  evaluateCronBudget,
+  evaluateBillStatusLag,
   CURSOR_STALE_HOURS,
   BACKFILL_STALE_HOURS,
   SENATE_VOTE_LOOKBACK_DAYS,
   SENATE_VOTE_MATCH_DAYS,
+  PRE_PASSAGE_STATUSES,
+  PASSAGE_VOTE_CATEGORIES,
+  STATUS_LAG_LOOKBACK_DAYS,
   type CursorSignal,
   type BackfillSignal,
   type CongressActionSignal,
+  type CronJobSignal,
+  type PassageVoteSignal,
 } from "@/lib/ingest-health";
 
 const MS_PER_DAY = 86_400_000;
@@ -29,12 +40,19 @@ const MS_PER_DAY = 86_400_000;
  * recorded that RepresentativeVote lacks. See lib/ingest-health for why those
  * signals are weekend- and recess-proof.
  *
+ * It also checks the scheduler (the 5-minute /api/cron/tick and each job's
+ * CronJob row, plus the fleet's month-to-date Cloud Run time) and the outcome
+ * the pipeline exists for: a bill whose chamber passed it in a recorded vote
+ * still showing an earlier status hours later.
+ *
  * Emits at most one alert per run while a breach persists (reportError dedupes
  * within 5 min and rate-limits to 10/hr), so a genuine multi-hour outage nags
  * about once an hour instead of spamming. Always returns 200 — the watchdog
  * succeeding while it reports an unhealthy fleet is not itself a failure.
  *
- * Protected by CRON_SECRET. Invoked hourly by GitHub Actions.
+ * Protected by CRON_SECRET. The tick runs it hourly after the status chain;
+ * GitHub Actions also runs it on its own schedule, from outside, so a dead
+ * tick still pages.
  */
 
 export const maxDuration = 60;
@@ -55,6 +73,9 @@ export async function GET(request: Request) {
     const actionsSince = new Date(
       now.getTime() - SENATE_VOTE_LOOKBACK_DAYS * MS_PER_DAY,
     );
+    const statusLagSince = new Date(
+      now.getTime() - STATUS_LAG_LOOKBACK_DAYS * MS_PER_DAY,
+    );
     const [
       cursorRows,
       metaAgg,
@@ -62,6 +83,8 @@ export async function GET(request: Request) {
       latestActions,
       actionHistory,
       senateRollCalls,
+      cronRows,
+      passageVotes,
     ] = await Promise.all([
       prisma.ingestCursor.findMany({ select: { key: true, updatedAt: true } }),
       prisma.bill.aggregate({ _max: { lastMetadataRefreshAt: true } }),
@@ -117,6 +140,29 @@ export async function GET(request: Request) {
           },
         },
       }),
+      prisma.cronJob.findMany(),
+      // Recent passage-deciding roll calls on bills whose status predates the
+      // vote, with tallies, so the evaluator can tell passed from failed. Same
+      // "+ 1 day" slack as backfill-bill-actions' priority pass: Congress.gov
+      // dates the status action by day, the roll call by minute.
+      prisma.$queryRaw<
+        Array<
+          Omit<PassageVoteSignal, "yea" | "nay"> & { yea: bigint; nay: bigint }
+        >
+      >`
+        SELECT b."billId", b."currentStatus", b."lastActionRefreshAt",
+               rv.chamber, rv."rollCallNumber", rv.category,
+               min(rv."votedAt") AS "votedAt",
+               count(*) FILTER (WHERE rv.vote IN ('Yea', 'Aye')) AS yea,
+               count(*) FILTER (WHERE rv.vote IN ('Nay', 'No')) AS nay
+        FROM "RepresentativeVote" rv
+        JOIN "Bill" b ON b.id = rv."billId"
+        WHERE rv.category IN (${Prisma.join(PASSAGE_VOTE_CATEGORIES)})
+          AND rv."votedAt" >= ${statusLagSince}
+          AND b."currentStatus" IN (${Prisma.join(PRE_PASSAGE_STATUSES)})
+          AND rv."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
+        GROUP BY b.id, rv.chamber, rv."rollCallNumber", rv.category
+      `,
     ]);
 
     const updatedByKey = new Map(cursorRows.map((r) => [r.key, r.updatedAt]));
@@ -161,9 +207,29 @@ export async function GET(request: Request) {
         : [],
     );
 
+    const cronByName = new Map(cronRows.map((r) => [r.name, r]));
+    const tick = cronByName.get(TICK_ROW);
+    const jobs: CronJobSignal[] = CRON_JOBS.flatMap((spec) => {
+      const row = cronByName.get(spec.name);
+      return row ? [{ ...row, everyMinutes: spec.everyMinutes }] : [];
+    });
+    const votes: PassageVoteSignal[] = passageVotes.map((v) => ({
+      ...v,
+      yea: Number(v.yea),
+      nay: Number(v.nay),
+    }));
+
     const breaches = [
       ...evaluateIngestHealth({ now, cursors, backfills }),
       ...evaluateSenateVotes({ now, actions, stored }),
+      ...evaluateScheduler(now, tick?.lastStartedAt ?? null),
+      ...evaluateCronJobs(now, jobs),
+      ...evaluateCronBudget(
+        now,
+        tick?.periodStart ?? null,
+        tick?.periodBusySeconds ?? 0,
+      ),
+      ...evaluateBillStatusLag(now, votes),
     ];
 
     if (breaches.length > 0) {

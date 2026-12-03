@@ -335,10 +335,22 @@ async function upsertBillFromList(
 
   const existing = await prisma.bill.findUnique({
     where: { billId },
-    select: { id: true },
+    select: { title: true, latestActionText: true, latestActionDate: true },
   });
 
   if (existing) {
+    // Each run re-reads LOOKBACK_HOURS of the change feed, so most bills it
+    // sees are ones the last run already wrote. Skip those: the read is
+    // inbound and free, but every write counts against Cloud Run's 1 GB free
+    // egress.
+    const latestActionText = listBill.latestAction?.text ?? null;
+    if (
+      existing.title === listBill.title &&
+      existing.latestActionText === latestActionText &&
+      existing.latestActionDate?.getTime() === latestActionDate?.getTime()
+    ) {
+      return "skipped";
+    }
     // UPDATE — refresh only the fields the list endpoint owns. Don't touch
     // currentStatus / sponsor / metadata; those are managed by
     // refresh-bill-metadata and stomping them every cron tick would

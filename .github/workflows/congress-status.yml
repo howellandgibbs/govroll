@@ -1,27 +1,16 @@
 name: congress-status
 
-# Refreshes the "Is Congress working right now?" widget data
-# (CongressChamberStatus) on a tight cadence.
+# Manual refresh of the "Is Congress working right now?" widget data
+# (CongressChamberStatus).
 #
-# Split out of ingest.yml on purpose: there this lived on a */10 schedule that
-# collided with the other ingest crons at :00/:20/:30/:50, and GitHub coalesces
-# overlapping schedules in one workflow into a single run (routing to just one
-# endpoint). That left the status untouched for an hour-plus at a time and
-# tripped the UI's staleness guard ("Status unavailable"). A dedicated file
-# gives the schedule clean, uncontested trigger slots.
-#
-# GitHub still doesn't guarantee on-time scheduled runs, so the UI tolerates
-# drift (see STALENESS_CEILING_MS in src/components/congress-status/resolve.ts)
-# rather than relying on sub-15-min precision here.
-#
-# Cadence: relaxed from */10 to */30 to stay under Vercel's free-tier Active
-# CPU budget — this was the single highest-frequency cron (~4.3k invocations/
-# month, a third of the total), each paying cold-start CPU. */30 is still 3x
-# inside the 90-min STALENESS_CEILING_MS, so the widget never reads "stale".
+# The refresh itself is scheduled by /api/cron/tick every 30 minutes
+# (src/lib/cron-schedule.ts), which Supabase pg_cron calls every 5 minutes.
+# This workflow used to schedule it on */30, but by Dec 2026 GitHub ran it
+# about twice a day, so the header read "Status unavailable" (older than
+# STALENESS_CEILING_MS in src/components/congress-status/resolve.ts) while
+# the House was voting. It stays as a manual run.
 
 on:
-  schedule:
-    - cron: "*/30 * * * *" # every 30 minutes (UTC)
   workflow_dispatch: {}
 
 # We only call an authenticated HTTP endpoint on govroll.com — no write scopes.
