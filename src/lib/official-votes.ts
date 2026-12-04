@@ -1,4 +1,4 @@
-import axios from "axios";
+import axios, { type AxiosRequestConfig } from "axios";
 import { parseStringPromise } from "xml2js";
 import { isTransientCongressError, withRetry } from "./congress-api";
 
@@ -21,9 +21,15 @@ import { isTransientCongressError, withRetry } from "./congress-api";
  * Errors go through withRetry + axios so the cron's transient classifier
  * (isTransientCongressError) treats a 5xx/429/network drop as backpressure.
  *
- * senate.gov's Akamai WAF has refused every server-side client (403, a
- * browser-only challenge) since 2026-10-23; fetch-votes then reads the Senate
+ * senate.gov's Akamai WAF refused every server-side client (403, a
+ * browser-only challenge) from 2026-10-23 until at least late November, and
+ * answered again by 2026-12-03; while it refuses, fetch-votes reads the Senate
  * from Voteview instead (voteview.ts).
+ *
+ * senate.gov lists a vote in its menu before it posts the vote's file. Until
+ * then the file's URL redirects to an HTML "not available" page, which
+ * fetchSenateRollCall reports as null (not yet published) rather than as a
+ * document that won't parse.
  */
 
 const USER_AGENT = "Govroll/1.0 (+https://govroll.com; civic transparency)";
@@ -35,11 +41,11 @@ const http = axios.create({
   headers: { "User-Agent": USER_AGENT, Accept: "text/xml, application/xml" },
 });
 
-/** GET, retrying only transient failures: a refusal (senate.gov's WAF 403) or
- *  a 404 is an answer, and asking again just repeats it. */
-function get(url: string) {
+/** GET, retrying only transient failures: a refusal (senate.gov's WAF 403), a
+ *  404 or a redirect is an answer, and asking again just repeats it. */
+function get(url: string, config?: AxiosRequestConfig) {
   return withRetry(
-    () => http.get<string>(url),
+    () => http.get<string>(url, config),
     2,
     1000,
     isTransientCongressError,
@@ -502,15 +508,45 @@ export async function parseSenateRollCall(
   };
 }
 
+/** Where senate.gov redirects a vote file it hasn't posted yet. */
+const SENATE_VOTE_NOT_AVAILABLE = "roll-call-vote-not-available";
+
+/**
+ * Fetch Senate vote `voteNumber` of `year`'s session; null when senate.gov
+ * lists the vote but hasn't posted its file yet.
+ *
+ * senate.gov answers an unposted vote with a 301 to an HTML page
+ * (/legislative/roll-call-vote-not-available.htm), so redirects aren't
+ * followed: following it handed the HTML to the XML parser, which threw, and
+ * failed the whole Senate walk (2026-12-03). Any other redirect is left as an
+ * axios error, so fetch-votes treats senate.gov as unavailable and reads
+ * Voteview instead.
+ */
 export async function fetchSenateRollCall(
   year: number,
   voteNumber: number,
-): Promise<ParsedRollCall> {
+): Promise<ParsedRollCall | null> {
   const { congress, session } = congressForYear(year);
   const padded = String(voteNumber).padStart(5, "0");
   const url = `https://www.senate.gov/legislative/LIS/roll_call_votes/vote${congress}${session}/vote_${congress}_${session}_${padded}.xml`;
-  const res = await get(url);
-  return parseSenateRollCall(res.data);
+  try {
+    const res = await get(url, { maxRedirects: 0 });
+    return parseSenateRollCall(res.data);
+  } catch (error) {
+    if (isNotAvailableRedirect(error)) return null;
+    throw error;
+  }
+}
+
+function isNotAvailableRedirect(error: unknown): boolean {
+  if (!axios.isAxiosError(error) || !error.response) return false;
+  const { status, headers } = error.response;
+  const location = String(headers?.location ?? "");
+  return (
+    status >= 300 &&
+    status < 400 &&
+    location.includes(SENATE_VOTE_NOT_AVAILABLE)
+  );
 }
 
 /** LIS member id ("S428") → bioguide id, for every sitting senator. */

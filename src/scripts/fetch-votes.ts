@@ -42,6 +42,15 @@ const OVERLAP_DAYS = 2;
 // are free, keyless public sites — a busy day is a few dozen files, so stay
 // polite.
 const FETCH_SPACING_MS = 100;
+// senate.gov lists a vote in its menu before it posts the vote's file,
+// usually by hours. A day with a listed-but-unposted vote holds its chamber's
+// cursor there (later days are still read and stored) so the first run after
+// the file appears picks the vote up, for up to this many days. The
+// OVERLAP_DAYS re-walk alone would drop a vote posted more than two days late.
+// Past the limit the walk moves on, so a file that never appears can't pin the
+// cursor and grow every run's re-walk forever; ingest-health has already paged
+// by then (SENATE_VOTE_GRACE_HOURS) if it was a vote on a bill.
+const HOLD_UNPUBLISHED_DAYS = 7;
 
 export interface FetchVotesOptions {
   /**
@@ -89,6 +98,8 @@ interface DayVotes {
   rollCalls: ParsedRollCall[];
   /** The deadline cut the day short: keep what was read, redo it next run. */
   partial: boolean;
+  /** Votes the source lists for the day but hasn't posted yet. */
+  unpublished?: number[];
 }
 
 /** Reads one chamber's roll calls day by day, keeping its place across days. */
@@ -159,7 +170,9 @@ function houseReader(): DayReader {
  * 2026-10-23, so the first senate.gov request that gets no answer moves the
  * rest of the run to Voteview: a blocked run costs one refused request, not
  * one per vote. An answer that won't parse still fails, so a format change
- * gets noticed rather than papered over.
+ * gets noticed rather than papered over. A vote the menu lists before its
+ * file is posted is skipped and reported as unpublished (see
+ * HOLD_UNPUBLISHED_DAYS).
  */
 function senateReader(): DayReader {
   let useVoteview = false;
@@ -175,12 +188,18 @@ function senateReader(): DayReader {
       menus.set(year, menu);
     }
     const rollCalls: ParsedRollCall[] = [];
+    const unpublished: number[] = [];
     for (const entry of menu
       .filter((e) => e.date === day)
       .sort((a, b) => a.voteNumber - b.voteNumber)) {
-      if (pastDeadline()) return { rollCalls, partial: true };
+      if (pastDeadline()) return { rollCalls, partial: true, unpublished };
       roster ??= await fetchSenateMemberRoster();
       const rc = await fetchSenateRollCall(year, entry.voteNumber);
+      await delay(FETCH_SPACING_MS);
+      if (!rc) {
+        unpublished.push(entry.voteNumber);
+        continue;
+      }
       // senate.gov keys senators by LIS id; resolve bioguide ids through the
       // Senate's roster of sitting senators (Voteview supplies them directly).
       const lisToBioguide = roster;
@@ -194,9 +213,8 @@ function senateReader(): DayReader {
             null,
         })),
       });
-      await delay(FETCH_SPACING_MS);
     }
-    return { rollCalls, partial: false };
+    return { rollCalls, partial: false, unpublished };
   };
 
   const fromVoteview: DayReader = async (day, pastDeadline) => {
@@ -241,6 +259,10 @@ interface ChamberWalk {
   /** First ET day this chamber walks. */
   from: string;
   failed: boolean;
+  /** The first day this run with a vote listed but not yet posted (within
+   *  HOLD_UNPUBLISHED_DAYS). The chamber's cursor stays here; later days are
+   *  still read and stored. */
+  heldAt: string | null;
 }
 
 /**
@@ -258,6 +280,9 @@ export async function fetchVotesFunction(opts: FetchVotesOptions = {}) {
   try {
     const now = dayjs();
     const today = etDate(now.toDate());
+    const holdFrom = etDate(
+      now.subtract(HOLD_UNPUBLISHED_DAYS, "day").toDate(),
+    );
     const readers: [VoteChamber, DayReader][] = [
       ["house", houseReader()],
       ["senate", senateReader()],
@@ -272,6 +297,7 @@ export async function fetchVotesFunction(opts: FetchVotesOptions = {}) {
           ? opts.since.toISOString().slice(0, 10)
           : etDate((await resolveStartDate(chamber, now)).toDate()),
         failed: false,
+        heldAt: null,
       });
     }
 
@@ -290,18 +316,38 @@ export async function fetchVotesFunction(opts: FetchVotesOptions = {}) {
       for (const w of walks) {
         if (w.failed || day < w.from) continue;
         try {
-          const { rollCalls, partial } = await w.read(day, pastDeadline);
+          const {
+            rollCalls,
+            partial,
+            unpublished = [],
+          } = await w.read(day, pastDeadline);
           // Write whatever was gathered — rows are idempotent, so a partial
           // day is safe to keep — but only advance the cursor past a complete
           // day.
           await persistRollCalls(rollCalls);
           console.log(
             `[fetch-votes] ${day} ${w.chamber}: ${rollCalls.length} roll calls` +
+              (unpublished.length > 0
+                ? ` (not posted yet: ${unpublished.join(", ")})`
+                : "") +
               (partial
                 ? " (partial — deadline reached, redoing next run)"
                 : ""),
           );
           if (partial) break walk;
+
+          if (unpublished.length > 0 && !w.heldAt) {
+            if (day >= holdFrom) {
+              w.heldAt = day;
+              console.log(
+                `[fetch-votes] holding the ${w.chamber} cursor at ${day} until its votes are posted`,
+              );
+            } else {
+              console.warn(
+                `[fetch-votes] ${w.chamber} votes ${unpublished.join(", ")} of ${day} still not posted after ${HOLD_UNPUBLISHED_DAYS} days; moving on without them`,
+              );
+            }
+          }
 
           // Advance the cursor only after the day's writes succeed. If a later
           // day throws, the cursor stays at the last fully-ingested day rather
@@ -309,8 +355,16 @@ export async function fetchVotesFunction(opts: FetchVotesOptions = {}) {
           // calendar date in ET, so etDate() reads it back as the next day to
           // walk. Today's run stores `now`, so the next run re-walks today for
           // roll calls cast later this evening.
-          const advanced =
-            day === today
+          //
+          // A held chamber writes its held day instead, every day, even when
+          // that moves the cursor back: a cursor already past the held day
+          // would let it drop out of the overlap re-walk. Writing the row also
+          // keeps its updatedAt current, so ingest-health's stale-cursor check
+          // sees the runs completing: a vote senate.gov hasn't posted isn't a
+          // stall of ours, and the Senate vote check pages if it stays missing.
+          const advanced = w.heldAt
+            ? new Date(`${w.heldAt}T12:00:00Z`)
+            : day === today
               ? now.toDate()
               : new Date(`${nextDay(day)}T12:00:00Z`);
           await prisma.ingestCursor.upsert({

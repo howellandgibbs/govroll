@@ -178,19 +178,37 @@ function mockHouse(rolls: Parameters<typeof houseRollXml>[0][]): number[] {
   return requested;
 }
 
+const SENATE_NOT_AVAILABLE =
+  "https://www.senate.gov/legislative/roll-call-vote-not-available.htm";
+
+/**
+ * Serve senate.gov's menu, vote files and roster. `unposted` votes are listed
+ * in the menu but, like the live site before it posts a vote's file, their
+ * file answers a 301 to an HTML "not available" page (served too, so a client
+ * that follows the redirect gets HTML its XML parser rejects).
+ */
 function mockSenate(
   votes: Parameters<typeof senateVoteXml>[0][],
   roster: { lis: string; bioguide: string }[],
+  unposted: { n: number; day: string }[] = [],
 ) {
+  const listed = [...votes.map((v) => ({ n: v.n, day: v.day })), ...unposted];
   server.use(
     http.get(
       "https://www.senate.gov/legislative/LIS/roll_call_lists/:file",
-      () => {
-        const year = votes[0] ? parts(votes[0].day).y : 2026;
+      ({ params }) => {
+        // vote_menu_{congress}_{session}.xml lists one session's votes, so a
+        // walk that crosses New Year sees each vote in its own year's menu.
+        const [congress, session] = String(params.file)
+          .replace(/\D+/g, " ")
+          .trim()
+          .split(" ")
+          .map(Number);
+        const year = 1789 + 2 * (congress - 1) + (session - 1);
         return HttpResponse.text(
           senateMenuXml(
             year,
-            votes.map((v) => ({ n: v.n, day: v.day })),
+            listed.filter((v) => parts(v.day).y === year),
           ),
         );
       },
@@ -201,11 +219,22 @@ function mockSenate(
         const n = Number(
           String(params.file).split("_").pop()!.replace(/\D/g, ""),
         );
+        if (unposted.some((u) => u.n === n)) {
+          return new HttpResponse(null, {
+            status: 301,
+            headers: { Location: SENATE_NOT_AVAILABLE },
+          });
+        }
         const v = votes.find((x) => x.n === n);
         return v
           ? HttpResponse.text(senateVoteXml(v))
           : HttpResponse.text("", { status: 404 });
       },
+    ),
+    http.get(SENATE_NOT_AVAILABLE, () =>
+      HttpResponse.html(
+        "<html><head><title>Vote Not Available</title></head><body><p>This roll call vote is not yet available.</div></body></html>",
+      ),
     ),
     http.get(
       "https://www.senate.gov/legislative/LIS_MEMBER/cvc_member_data.xml",
@@ -710,6 +739,138 @@ describe("GET /api/cron/fetch-votes", () => {
         dayjs().subtract(1, "day").valueOf(),
       );
     }
+  });
+
+  describe("a Senate vote listed before senate.gov posts its file", () => {
+    async function rollCallsStored(): Promise<(number | null)[]> {
+      const votes = await getTestPrisma().representativeVote.findMany({
+        orderBy: { rollCallNumber: "asc" },
+      });
+      return votes.map((v) => v.rollCallNumber);
+    }
+
+    async function senateCursor() {
+      return (await getTestPrisma().ingestCursor.findUnique({
+        where: { key: "fetch-votes-senate" },
+      }))!;
+    }
+
+    async function seedSenator(n: number) {
+      const sen = await seedRepresentative({
+        bioguideId: `S00${n}`,
+        lastName: "Waiting",
+        state: "ME",
+        chamber: "senator",
+      });
+      await seedBill({
+        billId: `senate_bill-${n}-119`,
+        billType: "senate_bill",
+      });
+      return {
+        roster: [{ lis: "S410", bioguide: sen.bioguideId }],
+        vote: (rollCall: number, day: string) => ({
+          n: rollCall,
+          day,
+          question: "On Passage of the Bill",
+          docType: "S.",
+          docNumber: n,
+          members: [{ lis: "S410", last: "Waiting", state: "ME", vote: "Yea" }],
+        }),
+      };
+    }
+
+    it("stores the rest of the day and succeeds (the 2026-12-03 failure)", async () => {
+      // Before the fix the client followed the redirect, the XML parser threw
+      // on the HTML page, and the whole Senate walk failed with a 500.
+      const today = etDay(0);
+      const { roster, vote } = await seedSenator(300);
+      mockSenate([vote(300, today)], roster, [{ n: 301, day: today }]);
+
+      const res = await invokeCron(GET);
+      expect(res.status).toBe(200);
+      expect((await res.json()).ok).toBe(true);
+      expect(await rollCallsStored()).toEqual([300]);
+      // From senate.gov, not Voteview: the vote has its time of day.
+      const stored = await getTestPrisma().representativeVote.findFirst();
+      expect(stored!.votedAt?.toISOString()).toBe(`${today}T12:51:00.000Z`);
+      // Held at today, which the next run re-walks.
+      expect((await senateCursor()).cursor.toISOString()).toBe(
+        `${today}T12:00:00.000Z`,
+      );
+    });
+
+    it("holds the cursor at that day, still storing later days, and picks the vote up once it's posted", async () => {
+      const db = getTestPrisma();
+      // A stale cursor (an outage) starts the walk 5 days back, past the
+      // 2-day overlap: only the cursor brings the held day back next run.
+      await db.ingestCursor.create({
+        data: {
+          key: "fetch-votes-senate",
+          cursor: dayjs().subtract(5, "day").toDate(),
+          updatedAt: dayjs().subtract(20, "hour").toDate(),
+        },
+      });
+      const { roster, vote } = await seedSenator(41);
+      const held = etDay(4);
+      mockSenate([vote(40, held), vote(42, etDay(1))], roster, [
+        { n: 41, day: held },
+      ]);
+
+      expect((await invokeCron(GET)).status).toBe(200);
+      expect(await rollCallsStored()).toEqual([40, 42]);
+      const row = await senateCursor();
+      expect(row.cursor.toISOString()).toBe(`${held}T12:00:00.000Z`);
+      // The row is still written, so ingest-health's stale-cursor check sees
+      // the run complete rather than paging 12h into the wait.
+      expect(row.updatedAt.getTime()).toBeGreaterThan(
+        dayjs().subtract(1, "minute").valueOf(),
+      );
+
+      // senate.gov posts the file: the next run reads it and moves on.
+      server.resetHandlers();
+      mockSenate([vote(40, held), vote(41, held), vote(42, etDay(1))], roster);
+      expect((await invokeCron(GET)).status).toBe(200);
+      expect(await rollCallsStored()).toEqual([40, 41, 42]);
+      expect((await senateCursor()).cursor.getTime()).toBeGreaterThan(
+        dayjs().subtract(1, "day").valueOf(),
+      );
+    });
+
+    it("moves the cursor back to that day when it had already passed it", async () => {
+      // A healthy cursor from an earlier run today: the overlap re-walks
+      // yesterday, but once yesterday leaves the overlap only the cursor
+      // would bring it back.
+      await getTestPrisma().ingestCursor.create({
+        data: {
+          key: "fetch-votes-senate",
+          cursor: dayjs().subtract(1, "hour").toDate(),
+        },
+      });
+      const { roster, vote } = await seedSenator(55);
+      const yesterday = etDay(1);
+      mockSenate([vote(55, yesterday)], roster, [{ n: 56, day: yesterday }]);
+
+      expect((await invokeCron(GET)).status).toBe(200);
+      expect(await rollCallsStored()).toEqual([55]);
+      expect((await senateCursor()).cursor.toISOString()).toBe(
+        `${yesterday}T12:00:00.000Z`,
+      );
+    });
+
+    it("moves on once the vote is older than the hold window", async () => {
+      await getTestPrisma().ingestCursor.create({
+        data: {
+          key: "fetch-votes-senate",
+          cursor: dayjs().subtract(10, "day").toDate(),
+        },
+      });
+      mockSenate([], [], [{ n: 77, day: etDay(9) }]);
+
+      expect((await invokeCron(GET)).status).toBe(200);
+      expect((await senateCursor()).cursor.getTime()).toBeGreaterThan(
+        dayjs().subtract(1, "day").valueOf(),
+      );
+    });
   });
 
   it("stops quietly on a transient upstream outage, leaving that chamber's cursor for the watchdog", async () => {
