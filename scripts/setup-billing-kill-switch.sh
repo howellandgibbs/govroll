@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Stop serving govroll when the Google Cloud project's monthly cost goes over a
-# limit (default $0, i.e. any charge at all).
+# limit (default $1).
+#
+# The default was $0 until Dec 2026, when one scraper pushed egress about a cent
+# past the free tier and the switch closed the site for 12 hours. A month-to-date
+# cost never goes back down, so at $0 the site would have stayed closed until
+# the 1st. $1 still stops a runaway bill.
 #
 #   Cloud Billing budget --> Pub/Sub topic --> billing-kill-switch (Cloud Run)
 #                                               sets govroll's ingress to
@@ -13,7 +18,7 @@
 # manage budgets on the billing account):
 #   GCP_PROJECT=<project-id> BILLING_ACCOUNT=<billing-account-id> \
 #     scripts/setup-billing-kill-switch.sh
-# Options: COST_LIMIT=<dollars> (default 0); DRY_RUN=1 to only validate stops
+# Options: COST_LIMIT=<dollars> (default 1); DRY_RUN=1 to only validate stops
 # without applying them; ENFORCE_FROM=YYYY-MM-DD to validate only for budget
 # months that start before that date (for installing it mid-month).
 #
@@ -32,7 +37,7 @@ set -euo pipefail
 PROJECT="${GCP_PROJECT:?Set GCP_PROJECT to the Google Cloud project id}"
 BILLING="${BILLING_ACCOUNT:?Set BILLING_ACCOUNT to the billing account id}"
 REGION="${GCP_REGION:-us-west1}"
-LIMIT="${COST_LIMIT:-0}"
+LIMIT="${COST_LIMIT:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 ENFORCE_FROM="${ENFORCE_FROM:-}"
 TARGET="govroll"
@@ -129,7 +134,10 @@ fi
 
 # 4. The budget, scoped to this project only (the billing account is shared).
 #    Cost is net of credits: free-tier usage is applied as a credit, so it must
-#    not count. Email alerts go to the billing admins at the first cent.
+#    not count. Email alerts go to the billing admins at 10% and 50% of the
+#    limit, before the switch acts at 100%. An update keeps the budget's
+#    existing alert thresholds: `--threshold-rules-from-file` crashes gcloud on
+#    update, and `--add-threshold-rule` would add duplicates on every re-run.
 BUDGET_ARGS=(
   --display-name "govroll kill switch"
   --budget-amount "$(python3 -c "print(max(float('$LIMIT'), 0.01))")USD"
@@ -145,7 +153,8 @@ if [ -n "$BUDGET" ]; then
   gcloud billing budgets update "$BUDGET" --billing-project "$PROJECT" "${BUDGET_ARGS[@]}"
 else
   gcloud billing budgets create --billing-account "$BILLING" --billing-project "$PROJECT" \
-    "${BUDGET_ARGS[@]}" --threshold-rule percent=1.0
+    "${BUDGET_ARGS[@]}" \
+    --threshold-rule percent=0.1 --threshold-rule percent=0.5 --threshold-rule percent=1.0
 fi
 
 echo "Kill switch ready: limit \$$LIMIT, dry run $DRY_RUN, $URL"

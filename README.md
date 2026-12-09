@@ -11,16 +11,16 @@ Govroll is a civic transparency platform that makes legislation accessible to ev
 - **Framework:** Next.js 16 (App Router)
 - **Database:** PostgreSQL via Prisma (with `@prisma/adapter-pg`)
 - **Auth:** Supabase Auth
-- **Hosting:** Vercel
+- **Hosting:** Google Cloud Run (us-west1) behind Cloudflare (proxy, WAF, edge cache)
 - **AI:** OpenAI + Anthropic (bill chat)
 - **Payments:** Stripe (donations)
-- **Data Sources:** GovTrack API, Congress.gov API
+- **Data Sources:** Congress.gov API; House Clerk and Senate roll-call XML (Voteview as the Senate fallback); unitedstates/congress-legislators for the member roster
 
 ## Local Development
 
 ### Prerequisites
 
-- Node.js 20+
+- Node.js 22 (`.nvmrc`; Prisma 7 breaks on Node 23)
 - Docker (for local PostgreSQL)
 
 ### Setup
@@ -72,36 +72,32 @@ npx tsx src/scripts/fetch-votes.ts                 # ~15min, no API key needed
 
 ## Environment Strategy
 
-| File            | Committed | Purpose                                     |
-| --------------- | --------- | ------------------------------------------- |
-| `.env.example`  | Yes       | Template with placeholder values            |
-| `.env`          | No        | Local dev config (copy from `.env.example`) |
-| Vercel env vars | N/A       | Production secrets (set in dashboard)       |
+| File           | Committed | Purpose                                     |
+| -------------- | --------- | ------------------------------------------- |
+| `.env.example` | Yes       | Template with placeholder values            |
+| `.env`         | No        | Local dev config (copy from `.env.example`) |
+| Cloud Run env  | N/A       | Production secrets (see below)              |
 
 There is no staging environment. All changes go directly from local dev to production via `main` branch pushes.
 
-### Syncing Env Vars to Vercel
+### Production secrets
 
 ```bash
-./scripts/setup-vercel-env.sh
+GCP_PROJECT=govroll-web-261112 scripts/set-cloud-run-secrets.sh [NAME ...]
 ```
 
-This script reads your `.env` and upserts each variable into Vercel project settings. `NEXT_PUBLIC_*` vars go to all environments; secrets go to production only. `DATABASE_URL` is excluded (production uses a different database).
+This prompts for each value without echoing it, merges the answers into the Cloud Run service's environment (blank keeps the current value), and deploys a new revision. Deploys from `main` keep the service's env as it is. The three `NEXT_PUBLIC_*` values are inlined into the browser bundle at build time, so they are repo variables, not secrets.
 
 ## Deployment
 
-Push to `main` triggers an automatic Vercel deployment. The build runs:
+Merges to `main` deploy themselves: once CI passes on `main`, `.github/workflows/deploy.yml` builds the Docker image (Next.js `standalone` output), pushes it to Artifact Registry and deploys it to the `govroll` Cloud Run service, signing in to Google Cloud through workload identity federation. `scripts/deploy-cloud-run.sh` is the manual fallback.
 
-```
-prisma generate && next build
-```
+Never pass `--ingress` to `gcloud run deploy`. The billing kill switch (below) stops the site by setting ingress to internal-only, and a deploy without `--ingress` keeps whatever is set, so a merge can't quietly reopen a stopped site.
 
 ### Database migrations
 
-Vercel builds **cannot reach** the prod Postgres on port 5432 (Supavisor
-lives on 6543; direct connections from Vercel egress are blocked). The
-build never runs `prisma migrate deploy`. So migrations apply manually
-via the Supabase MCP in the agent loop:
+Neither the build nor the deploy runs `prisma migrate deploy`.
+Migrations apply manually via the Supabase MCP in the agent loop:
 
 ```
 mcp__supabase__apply_migration(name, query)
@@ -134,55 +130,57 @@ was never applied — the thumbs-up/-down endpoint silently returned 500
 for 3 days before anyone noticed. We never want to learn about a missed
 migration from a user's broken click again.
 
-### Ingestion (GitHub Actions)
+### Ingestion (pg_cron tick)
 
-Govroll runs on Vercel Hobby, which caps cron jobs at once-per-day. To get
-fresher data (recorded floor votes in ~30 minutes, not ~24 hours), the
-data pipeline is scheduled by **GitHub Actions** (`.github/workflows/ingest.yml`),
-which calls idempotent, CRON_SECRET-gated endpoints on govroll.com.
+Supabase `pg_cron` calls `/api/cron/tick` every 5 minutes (job `govroll-tick`, set up by `scripts/setup-cron-tick.sql`). The tick runs whichever jobs are due under the schedule in `src/lib/cron-schedule.ts`, side by side in one request, and records each run in the `CronJob` table (last status, duration, response, and the month's busy seconds). Every job is an idempotent, `CRON_SECRET`-gated endpoint under `/api/cron/`. The tick calls the `run.app` URL, not govroll.com, because a tick can run up to 285 s and Cloudflare cuts proxied requests at about 125 s.
 
-| Endpoint                            | Cadence              | Purpose                                        |
-| ----------------------------------- | -------------------- | ---------------------------------------------- |
-| `/api/cron/compute-congress-status` | every 30 min         | In-session / recess / break detector           |
-| `/api/cron/fetch-votes`             | hourly               | Recorded roll-call votes (cursor + 2d overlap) |
-| `/api/cron/compute-momentum`        | hourly               | Recomputes alive/dormant/dead signal           |
-| `/api/cron/backfill-bill-text`      | hourly               | Fills missing bill text (small batch)          |
-| `/api/cron/backfill-bill-actions`   | hourly               | Status / action history for active bills       |
-| `/api/cron/backfill-cosponsors`     | every 2h             | Individual cosponsor rows                      |
-| `/api/cron/fetch-bills`             | every 3h             | New bills since our latest                     |
-| `/api/cron/refresh-bill-metadata`   | hourly               | Sponsor / policyArea / CRS summary refresh     |
-| `/api/cron/evaluate-budget`         | hourly               | Recomputes AI budget gate                      |
-| `/api/cron/ingest-health`           | hourly               | Stall watchdog (pages on sustained stalls)     |
-| `/api/cron/cleanup-expired-cache`   | daily 03:30 UTC      | Sweeps expired AiResponseCache rows            |
-| `/api/cron/fetch-representatives`   | weekly Mon 10:00 UTC | Member roster refresh                          |
-| `/api/cron/embed-large-bills`       | paused (manual)      | Chat RAG embeddings for large bills            |
+| Endpoint                            | Cadence                   | Purpose                                        |
+| ----------------------------------- | ------------------------- | ---------------------------------------------- |
+| `/api/cron/compute-congress-status` | every 30 min              | In-session / recess / break detector           |
+| `/api/cron/fetch-votes`             | hourly                    | Recorded roll-call votes (cursor + 2d overlap) |
+| `/api/cron/backfill-bill-actions`   | hourly, after fetch-votes | Status / action history for active bills       |
+| `/api/cron/compute-momentum`        | hourly, after actions     | Recomputes alive/dormant/dead signal           |
+| `/api/cron/ingest-health`           | hourly, after momentum    | Stall and budget watchdog (pages on breaches)  |
+| `/api/cron/evaluate-budget`         | hourly                    | Recomputes AI budget gate                      |
+| `/api/cron/backfill-bill-text`      | every 2h                  | Fills missing bill text (small batch)          |
+| `/api/cron/fetch-bills`             | every 3h                  | New bills since our latest                     |
+| `/api/cron/backfill-cosponsors`     | every 3h                  | Individual cosponsor rows                      |
+| `/api/cron/refresh-bill-metadata`   | every 4h, 55 s deadline   | Sponsor / policyArea / CRS summary refresh     |
+| `/api/cron/cleanup-expired-cache`   | daily 03:00 UTC           | Sweeps expired AiResponseCache rows            |
+| `/api/cron/fetch-representatives`   | weekly Mon 10:00 UTC      | Member roster refresh                          |
+| `/api/cron/embed-large-bills`       | not scheduled (manual)    | Chat RAG embeddings for large bills            |
 
 The AI precompute crons (`generate-change-summaries`, `generate-bill-explainers`,
 `generate-section-captions`) exist as endpoints but are not on any schedule —
 manual-only since `937d70f` killed pre-launch precompute spend. AI for those
 features now runs lazily on user action.
 
-**One-time setup in the GitHub repo:**
+`maxDuration` does nothing on Cloud Run, so a job that calls a slow upstream needs its own deadline (see `refresh-bill-metadata`). Jobs sharing a tick cost about as much busy time as the longest of them.
 
-1. `Settings → Secrets and variables → Actions → Secrets` — add `CRON_SECRET` matching the Vercel env var.
-2. `Settings → Secrets and variables → Actions → Variables` — add `GOVROLL_BASE_URL` = `https://govroll.com` (no trailing slash).
+**GitHub Actions** (`.github/workflows/ingest.yml`) no longer schedules ingest; by Dec 2026 it ran each trigger about once a day. It keeps two jobs:
 
-**Manual trigger:** `Actions → ingest → Run workflow → pick endpoint`. Useful
-for one-off backfills or forcing fresh data after a deploy.
+- a scheduled `ingest-health` call from outside, which pages when the tick has stopped or the site doesn't answer (a tick can't report its own absence);
+- **manual runs** of any endpoint: `Actions → ingest → Run workflow → pick endpoint`. They start at once and bypass the tick's job claims, which is harmless because every endpoint is idempotent.
+
+It needs the repo secret `CRON_SECRET` (matching Cloud Run's) and the repo variable `GOVROLL_BASE_URL` (the `run.app` URL, no trailing slash).
 
 `fetch-votes` also takes an optional `since` (YYYY-MM-DD) input for a deep
 backfill — it walks day-by-day from that date and advances its `IngestCursor`
 per day, so a backfill larger than one run's budget resumes on the next run
-(the regular 30-min cron continues it until it catches up to the present).
+(the hourly tick continues it until it catches up to the present).
 
-**Why not Vercel cron?** Hobby allows 100 crons but only at daily minimum
-interval (`0 */4 * * *` fails to deploy). GH Actions cron is free, supports
-5-minute intervals, and has its own run history. If we upgrade to Vercel
-Pro, we can move some of these back to Vercel cron for simpler operations.
+### Cost guards
+
+The site is meant to stay inside free tiers: Cloud Run gives 180,000 vCPU-seconds and 1 GB of egress a month, and outbound traffic is the limit real traffic hits first.
+
+- **Billing kill switch** (`scripts/setup-billing-kill-switch.sh`, `infra/billing-kill-switch/`): a Cloud Billing budget publishes the month's cost to Pub/Sub. Past the limit (default $1) the switch sets the service's ingress to internal-only, and it reopens the site when a new month starts. Emails go out at 10%, 50% and 100%. At $0 it closed the site for 12 hours on Dec 9 2026 over about a cent.
+- **Cron busy budget:** `ingest-health` pages when the tick's busy seconds project past `CRON_BUSY_BUDGET_SECONDS` (72,000, 40% of the free tier) for the month.
+- **Cloudflare edge cache:** public pages send `public, s-maxage` (`src/lib/edge-cache.ts`), and a Cloudflare cache rule honours it, so repeat views never reach Cloud Run. RSC requests, cookie-holders on `/` and any 5xx stay private.
+- **Cloudflare WAF:** custom rules block or challenge scrapers (Chinese cloud networks and country CN, and the Chrome/152 residential-proxy scraper of Dec 2026). Keep verified search and AI search bots allowed.
 
 ## Architecture Notes
 
 - **API routes** live in `src/app/api/`. Protected routes use `getAuthenticatedUserId()` from `src/lib/auth.ts`.
 - **Admin endpoints** (`/api/admin/*`) require the `ADMIN_API_KEY` header.
 - **AI chat** is budget-gated: if monthly AI spend exceeds donation income, chat is automatically disabled. See `src/lib/budget.ts` and `src/lib/ai-gate.ts`.
-- **Bill data** flows: GovTrack (bills, votes, reps) + Congress.gov (text, actions, metadata). The daily cron keeps both in sync.
+- **Bill data** flows: Congress.gov (bills, text, actions, metadata), House Clerk and Senate roll-call XML (votes, with Voteview as the Senate fallback), and congress-legislators (members). The pg_cron tick keeps them in sync.

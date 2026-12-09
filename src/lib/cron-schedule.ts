@@ -12,7 +12,8 @@
  * for the time an instance has at least one request in flight, so jobs that
  * run side by side in one tick cost about as much as the longest of them. The
  * site has to stay inside Cloud Run's free tier (the billing kill switch stops
- * serving at the first cent), so most jobs share the top-of-the-hour slot.
+ * serving once the month's cost passes $1), so most jobs share the
+ * top-of-the-hour slot.
  *
  * Slots are aligned to the Unix epoch, which began on a Thursday at 00:00
  * UTC. A job with everyMinutes 60 runs at the top of each hour, 180 at 00:00,

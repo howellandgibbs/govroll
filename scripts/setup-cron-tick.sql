@@ -9,8 +9,8 @@
 --     ran each ingest endpoint about once a day, whatever the cron said.
 --   - Cloud Scheduler's free tier is 3 jobs per billing account, and
 --     govroll's billing account is shared with another project; one job past
---     that costs money, and the billing kill switch stops the site at the
---     first cent.
+--     that costs money, and the billing kill switch stops the site once
+--     the month's cost passes $1.
 --   - pg_cron and pg_net cost nothing extra, and the database the jobs need is
 --     the one calling them, so this adds no new way to fail.
 --
