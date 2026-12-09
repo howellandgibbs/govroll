@@ -1,9 +1,20 @@
 import "dotenv/config";
+import { runWithConcurrency } from "../lib/concurrency";
 import { fetchBillMetadata, isQuotaError } from "../lib/congress-api";
 import { parseBillId } from "../lib/parse-bill-id";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
 
 const prisma = createStandalonePrisma();
+
+/** Bills fetched at once, as in backfill-bill-text. */
+const CONCURRENCY = 3;
+
+export interface RefreshMetadataResult {
+  ok: number;
+  failed: number;
+  /** The deadline stopped the batch; the rest stay queued for the next run. */
+  timedOut: boolean;
+}
 
 /**
  * Fast metadata-only refresh. Unlike fetch-bill-text.ts this does NOT download
@@ -32,8 +43,19 @@ const prisma = createStandalonePrisma();
  * are NOT locked out by always stamping: they keep matching the
  * `shortText IS NULL` gap and get retried on a later tick, once the
  * never-refreshed backlog ahead of them has cleared.
+ *
+ * `deadlineMs` stops new bills from starting once a run has gone that long.
+ * When Congress.gov stops answering, each bill takes ~48s to give up (three
+ * 15s timeouts plus backoff); without a deadline a batch of 25 ran for 20
+ * minutes (Dec 5–7 2026) and held every tick it was in open to its limit.
  */
-export async function refreshBillMetadataFunction(limit = 25) {
+export async function refreshBillMetadataFunction(
+  limit = 25,
+  opts: { deadlineMs?: number } = {},
+): Promise<RefreshMetadataResult> {
+  const started = Date.now();
+  const deadlineMs = opts.deadlineMs ?? Number.POSITIVE_INFINITY;
+
   const bills = await prisma.bill.findMany({
     where: {
       OR: [
@@ -58,24 +80,31 @@ export async function refreshBillMetadataFunction(limit = 25) {
 
   if (bills.length === 0) {
     console.log("[refresh-metadata] no bills need refreshing");
-    return;
+    return { ok: 0, failed: 0, timedOut: false };
   }
 
   console.log(`[refresh-metadata] refreshing ${bills.length} bills`);
   let ok = 0;
   let failed = 0;
+  let timedOut = false;
+  let quotaSpent = false;
 
-  for (const bill of bills) {
+  await runWithConcurrency(bills, CONCURRENCY, async (bill) => {
+    if (quotaSpent) return;
+    if (Date.now() - started >= deadlineMs) {
+      timedOut = true;
+      return;
+    }
     const { congress, apiBillType, billNumber } = parseBillId(bill.billId);
     if (!congress || !apiBillType || !billNumber) {
       failed++;
-      continue;
+      return;
     }
     try {
       const meta = await fetchBillMetadata(congress, apiBillType, billNumber);
       if (!meta) {
         failed++;
-        continue;
+        return;
       }
       await prisma.bill.update({
         where: { id: bill.id },
@@ -105,14 +134,17 @@ export async function refreshBillMetadataFunction(limit = 25) {
     } catch (e) {
       // A 429 means the shared Congress.gov key's hourly quota is spent. Every
       // remaining bill in this batch would 429 too, so stop cleanly and let the
-      // next (hourly) run resume once the window resets — don't burn the batch
+      // next run resume once the window resets — don't burn the batch
       // (or page) hammering a spent key. These bills stay eligible, so no
       // progress is lost.
       if (isQuotaError(e)) {
-        console.warn(
-          `[refresh-metadata] Congress.gov 429 (quota) after ${ok} bills — stopping batch early; resumes next run`,
-        );
-        break;
+        if (!quotaSpent) {
+          console.warn(
+            `[refresh-metadata] Congress.gov 429 (quota) after ${ok} bills — stopping batch early; resumes next run`,
+          );
+        }
+        quotaSpent = true;
+        return;
       }
       failed++;
       console.warn(
@@ -120,9 +152,12 @@ export async function refreshBillMetadataFunction(limit = 25) {
         (e as Error).message,
       );
     }
-  }
+  });
 
-  console.log(`[refresh-metadata] done — ${ok} ok, ${failed} failed`);
+  console.log(
+    `[refresh-metadata] done — ${ok} ok, ${failed} failed${timedOut ? " (deadline reached; the rest resume next run)" : ""}`,
+  );
+  return { ok, failed, timedOut };
 }
 
 // CLI invocation

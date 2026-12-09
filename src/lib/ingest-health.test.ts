@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CRON_JOBS } from "./cron-schedule";
 import {
   BACKFILL_STALE_HOURS,
   CRON_BUSY_BUDGET_SECONDS,
@@ -26,6 +27,15 @@ describe("stale limits", () => {
   it("clear GitHub's worst observed gap between runs", () => {
     const limits = [...Object.values(CURSOR_STALE_HOURS), BACKFILL_STALE_HOURS];
     for (const hours of limits) expect(hours).toBeGreaterThan(9);
+  });
+
+  // A Congress.gov outage can leave several runs in a row with nothing
+  // refreshed, so slowing the job has to raise the limit with it.
+  it("give refresh-bill-metadata six runs to make progress", () => {
+    const job = CRON_JOBS.find((j) => j.name === "refresh-bill-metadata")!;
+    expect(BACKFILL_STALE_HOURS).toBeGreaterThanOrEqual(
+      (6 * job.everyMinutes) / 60,
+    );
   });
 });
 
