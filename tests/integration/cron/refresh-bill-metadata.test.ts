@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { http, HttpResponse } from "msw";
+import { delay, http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/refresh-bill-metadata/route";
+import { refreshBillMetadataFunction } from "@/scripts/refresh-bill-metadata";
 import { server } from "../msw-server";
 import { getTestPrisma } from "../db";
 import { seedBill } from "../fixtures";
@@ -212,5 +213,71 @@ describe("GET /api/cron/refresh-bill-metadata", () => {
     expect(already?.lastMetadataRefreshAt?.toISOString()).toBe(
       "2026-06-10T00:00:00.000Z",
     );
+  });
+
+  describe("stopping a batch early", () => {
+    const refreshedCount = () =>
+      getTestPrisma().bill.count({
+        where: { lastMetadataRefreshAt: { not: null } },
+      });
+
+    async function seedFive() {
+      for (const n of [90, 91, 92, 93, 94]) {
+        await seedBill({ billId: `house_bill-${n}-119` });
+      }
+    }
+
+    it("starts no new bill once the deadline passes, and leaves the rest queued", async () => {
+      await seedFive();
+      server.use(
+        http.get("https://api.congress.gov/v3/bill/119/hr/:n", async () => {
+          await delay(400);
+          return HttpResponse.json({
+            bill: {
+              title: "Title",
+              sponsors: [{ fullName: "Sponsor", bioguideId: "S000001" }],
+              latestAction: { actionDate: "2026-04-10", text: "Referred." },
+              cosponsors: { count: 0 },
+            },
+          });
+        }),
+      );
+
+      // The first three start together and outlast the deadline; they finish,
+      // and the last two never start.
+      const first = await refreshBillMetadataFunction(25, { deadlineMs: 200 });
+      expect(first).toEqual({ ok: 3, failed: 0, timedOut: true });
+      expect(await refreshedCount()).toBe(3);
+
+      // The next run picks up the two that were left.
+      const second = await refreshBillMetadataFunction(2);
+      expect(second).toEqual({ ok: 2, failed: 0, timedOut: false });
+      expect(await refreshedCount()).toBe(5);
+    });
+
+    it("stops on a spent Congress.gov quota without failing the run", async () => {
+      await seedFive();
+      const asked = new Set<string>();
+      server.use(
+        http.get("https://api.congress.gov/v3/bill/119/hr/:n", ({ params }) => {
+          asked.add(String(params.n));
+          return new HttpResponse(null, {
+            status: 429,
+            headers: { "retry-after": "3600" },
+          });
+        }),
+      );
+
+      const res = await invokeCron(GET);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        ok: true,
+        refreshed: 0,
+        timedOut: false,
+      });
+      // Only the bills already in flight were tried.
+      expect(asked.size).toBeLessThanOrEqual(3);
+      expect(await refreshedCount()).toBe(0);
+    });
   });
 });

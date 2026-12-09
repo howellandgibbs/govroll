@@ -66,7 +66,10 @@ export const CRON_JOBS: readonly CronJobSpec[] = [
     search: { limit: "300" },
   },
   { name: "fetch-bills", everyMinutes: 180 },
-  { name: "refresh-bill-metadata", everyMinutes: 120 },
+  // Titles, sponsors and CRS summaries change slowly, and this was the tick's
+  // longest job: every 2h, with no deadline, it put the month on pace for ~109k
+  // busy seconds against CRON_BUSY_BUDGET_SECONDS' 72k (Dec 2026).
+  { name: "refresh-bill-metadata", everyMinutes: 240 },
   { name: "backfill-bill-text", everyMinutes: 120 },
   { name: "backfill-cosponsors", everyMinutes: 180 },
   { name: "evaluate-budget", everyMinutes: 60 },

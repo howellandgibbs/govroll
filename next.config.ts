@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { EDGE_CACHE_HEADER_RULES } from "./src/lib/edge-cache";
 
 const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
@@ -42,6 +43,9 @@ const nextConfig: NextConfig = {
       source: "/:path*",
       headers: securityHeaders,
     },
+    // Cache-Control for public pages so Cloudflare can serve them; see
+    // src/lib/edge-cache.ts for which requests count and why.
+    ...EDGE_CACHE_HEADER_RULES,
   ],
 };
 
