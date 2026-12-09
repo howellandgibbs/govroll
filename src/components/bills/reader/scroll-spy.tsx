@@ -66,7 +66,7 @@ export function ScrollSpyProvider({
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          const slug = (entry.target as HTMLElement).dataset.sectionSlug;
+          const slug = entry.target.id;
           if (!slug) continue;
           if (entry.isIntersecting) visibleRef.current.add(slug);
           else visibleRef.current.delete(slug);
@@ -95,10 +95,10 @@ export function ScrollSpyProvider({
       },
     );
 
-    // Observe the live DOM. Targets are the `<section data-section-slug=…>`
-    // elements rendered by `<SectionRenderer>` (server-side). The IDs
+    // Observe the live DOM. Targets are the `<section id=…>` elements
+    // rendered by `<SectionRenderer>` / `<CollapsibleTopSection>`. The IDs
     // align because both rendering and observing read from the same
-    // `slugsInOrder` array.
+    // `slugsInOrder` array (which grows when a long bill's rest loads).
     const observed: Element[] = [];
     for (const slug of slugsInOrder) {
       const el = document.getElementById(slug);

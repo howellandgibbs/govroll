@@ -7,6 +7,7 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
+import { renderToString } from "react-dom/server";
 
 import { SectionRenderer } from "./section-renderer";
 import type { ReaderSection } from "./reader-types";
@@ -19,10 +20,8 @@ function makeSection(overrides: Partial<ReaderSection> = {}): ReaderSection {
   return {
     heading: "Section 1. Short title",
     content: "This Act may be cited as the Test Act.",
-    sectionRef: "Section 1",
     slug: "sec-1-short-title",
     depth: 1,
-    caption: null,
     ...overrides,
   };
 }
@@ -88,9 +87,9 @@ describe("<SectionRenderer> — caption is never rendered inline", () => {
     expect(screen.queryByLabelText("AI summary of this section")).toBeNull();
   });
 
-  it("does not render caption markup when caption is null", () => {
+  it("does not render caption markup when caption is absent", () => {
     const { container } = render(
-      <SectionRenderer section={makeSection({ caption: null })} />,
+      <SectionRenderer section={makeSection({ caption: undefined })} />,
     );
     expect(container.querySelector(".bill-prose-caption")).toBeNull();
   });
@@ -148,7 +147,7 @@ describe("<SectionRenderer> — content paragraphs", () => {
 });
 
 describe("<SectionRenderer> — data attributes (event-delegation contract)", () => {
-  it("section element carries id, data-section-slug, data-section-depth, data-section-heading", () => {
+  it("section element carries id = slug, data-section-depth and the bill-prose-section class", () => {
     const { container } = render(
       <SectionRenderer
         section={makeSection({
@@ -160,13 +159,45 @@ describe("<SectionRenderer> — data attributes (event-delegation contract)", ()
     );
     const sectionEl = container.querySelector("section") as HTMLElement;
     expect(sectionEl).toBeTruthy();
+    // Scroll-spy, deep links, chat citations and the selection popover
+    // all resolve a section by its id.
     expect(sectionEl.id).toBe("sec-5-funding--a-authorization");
-    expect(sectionEl.dataset.sectionSlug).toBe(
-      "sec-5-funding--a-authorization",
-    );
+    expect(sectionEl.classList.contains("bill-prose-section")).toBe(true);
     expect(sectionEl.dataset.sectionDepth).toBe("2");
-    expect(sectionEl.dataset.sectionHeading).toBe(
-      "Section 5. Funding > (a) Authorization",
+  });
+
+  it("writes the slug once and keeps the heading path out of attributes", () => {
+    // Every byte here repeats for each of a long bill's thousands of
+    // sections; the client looks the heading up by slug instead.
+    const html = renderToString(
+      <SectionRenderer
+        section={makeSection({
+          heading: "Section 5. Funding > (a) In general > (1)",
+          slug: "sec-5-funding--a-in-general--1",
+          depth: 3,
+          content: "Eligible persons.",
+        })}
+      />,
+    );
+    expect(html.split("sec-5-funding--a-in-general--1")).toHaveLength(2);
+    expect(html).not.toContain("data-section-slug");
+    expect(html).not.toContain("data-section-heading");
+    expect(html).not.toContain("Section 5. Funding");
+  });
+
+  it("inlines a bare marker without a React text separator comment", () => {
+    const html = renderToString(
+      <SectionRenderer
+        section={makeSection({
+          heading: "Section 5. Funding > (a) In general > (1)",
+          slug: "sec-5-funding--a-in-general--1",
+          depth: 3,
+          content: "Eligible persons.",
+        })}
+      />,
+    );
+    expect(html).toContain(
+      '<p><strong class="bill-prose-marker">(1)</strong> Eligible persons.</p>',
     );
   });
 });
@@ -246,21 +277,6 @@ describe("<SectionRenderer> — heading text fidelity", () => {
     );
     const heading = screen.getByRole("heading", { level: 4 });
     expect(heading.textContent).toBe("(1) Eligible person");
-  });
-
-  it("preserves the full path on data-section-heading for scroll-spy/breadcrumb", () => {
-    const { container } = render(
-      <SectionRenderer
-        section={makeSection({
-          depth: 3,
-          heading: "Section 5. Funding > (a) In general > (1) Eligible person",
-        })}
-      />,
-    );
-    const sectionEl = container.querySelector("section") as HTMLElement;
-    expect(sectionEl.dataset.sectionHeading).toBe(
-      "Section 5. Funding > (a) In general > (1) Eligible person",
-    );
   });
 
   it("preserves unicode in heading text", () => {

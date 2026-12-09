@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   AiChatbox,
@@ -41,6 +41,12 @@ export function ReaderInteractive({
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [sectionContext, setSectionContext] =
     useState<ChatSectionContext | null>(null);
+  // Latest entries for the delegated click handler below, which is bound
+  // once; the list grows when a long bill's remaining sections load.
+  const entriesRef = useRef(outlineEntries);
+  useEffect(() => {
+    entriesRef.current = outlineEntries;
+  }, [outlineEntries]);
 
   // Event delegation: the per-section "Ask AI about this section"
   // affordance is a server-rendered `<button data-section-ask-ai>`
@@ -58,13 +64,10 @@ export function ReaderInteractive({
       const slug = button.dataset.sectionSlug;
       if (!slug) return;
 
-      // Walk up to the section to recover the full heading and split
-      // back into a path. The slug alone isn't enough for the chat's
-      // section-context chip text.
-      const sectionEl = button.closest<HTMLElement>(
-        "section[data-section-slug]",
-      );
-      const heading = sectionEl?.dataset.sectionHeading ?? "";
+      // Recover the full heading from the slug and split it back into a
+      // path for the chat's section-context chip text.
+      const heading =
+        entriesRef.current.find((entry) => entry.slug === slug)?.heading ?? "";
       const sectionPath = pathFromHeading(heading);
       if (sectionPath.length === 0) return;
 

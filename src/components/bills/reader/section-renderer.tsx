@@ -5,8 +5,14 @@ import type { ReaderSection } from "./reader-types";
 /**
  * Render a single bill section: heading + body paragraphs. Server-
  * rendered, no interactivity. The wrapping `<section>` carries
- * `id={slug}` so deep-link scrolling and the intersection-observer
- * scroll-spy resolve consistently.
+ * `id={slug}` so deep-link scrolling, the intersection-observer
+ * scroll-spy and the selection popover all resolve sections by the
+ * same id (the popover via `closest(".bill-prose-section")`).
+ *
+ * Markup is deliberately lean: a long bill renders thousands of these,
+ * and each one's bytes are paid for on every page view. The slug is
+ * written once (`id`), and the heading path isn't repeated as an
+ * attribute — the client looks it up by slug from its section list.
  *
  * Heading display strategy:
  *   - Depth 1 (top-level `Section N. Title`): full heading as an <h2>.
@@ -23,8 +29,8 @@ import type { ReaderSection } from "./reader-types";
  * collapsed-group summary already surface them; duplicating captions
  * in the body crowded the text and interrupted reading flow.
  *
- * The full path stays on `data-section-heading` so the sticky
- * breadcrumb and scroll-spy keep working unchanged.
+ * The full path lives in the client's section list (keyed by slug),
+ * where the sticky breadcrumb and the chat context read it.
  */
 export function SectionRenderer({ section }: { section: ReaderSection }) {
   const paragraphs = section.content
@@ -43,10 +49,8 @@ export function SectionRenderer({ section }: { section: ReaderSection }) {
   return (
     <section
       id={section.slug}
-      data-section-slug={section.slug}
       data-section-depth={section.depth}
-      data-section-heading={section.heading}
-      className="bill-prose-section group/section"
+      className="bill-prose-section"
     >
       {inlineMarker ? null : (
         <div className="bill-prose-heading-row">
@@ -90,7 +94,10 @@ export function SectionRenderer({ section }: { section: ReaderSection }) {
           <p key={`${section.slug}-p${i}`}>
             {inlineMarker && i === 0 ? (
               <>
-                <strong className="bill-prose-marker">{marker}</strong> {para}
+                {/* One text node after the marker: `{" "}{para}` would
+                    make React separate two with a `<!-- -->` comment. */}
+                <strong className="bill-prose-marker">{marker}</strong>
+                {` ${para}`}
               </>
             ) : (
               para

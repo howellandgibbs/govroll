@@ -4,6 +4,7 @@ import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { buildReaderSections } from "@/lib/bills/reader-sections";
+import { firstRenderSectionCount, readerStats } from "@/lib/bills/reader-stats";
 import { maybeFetchBillTextInBackground } from "@/lib/on-demand-bill-text";
 import { getCurrentCongress } from "@/lib/momentum";
 import {
@@ -40,16 +41,21 @@ import type {
 // is marginal; keeping the redirects working on the reader route matters
 // more for SEO.
 //
-// Rendered per request — deliberately NOT ISR. This route used to be
-// on-demand ISR (1h revalidate), which on Vercel writes every freshly
-// rendered page to durable storage — the full bill text twice (HTML + RSC
-// payload) — and each deploy starts a fresh ISR cache. Crawlers sweeping
-// ~43k reader pages therefore re-spent the Hobby plan's whole monthly ISR
-// write budget after every deploy (100% alerts in Aug and Sep 2026). With
-// ~90% of reader hits being MISS/STALE renders anyway (crawler traffic
-// rarely repeats a page), rendering per request costs little extra CPU and
-// takes ISR writes off the table. Supabase Pro's egress allowance absorbs
-// the fullText reads that the ISR cache used to spare.
+// Rendered per request, and cached at Cloudflare instead of by Next (ISR).
+// next.config gives this route a public `s-maxage` (src/lib/edge-cache.ts),
+// so repeat views of a bill's text are served by Cloudflare for free.
+//
+// ISR was dropped on Vercel, where every render wrote the full text twice
+// (HTML + RSC payload) against the Hobby plan's write budget. On Cloud Run
+// it is still the wrong cache:
+// - Its files land on the container's in-memory filesystem. One render of
+//   the largest bill is ~40 MB of HTML plus ~14 MB of RSC payload, so a
+//   crawler sweep of ~43k reader pages would push toward the 1 GiB limit.
+// - It regenerates after the response is sent, when Cloud Run throttles the
+//   CPU.
+// - It sends a year-long `stale-while-revalidate`, which would leave
+//   Cloudflare holding HTML long after a deploy.
+// Crawlers rarely repeat a page anyway, so an origin cache would mostly miss.
 export const dynamic = "force-dynamic";
 
 type RouteParams = Promise<{
@@ -304,6 +310,15 @@ export default async function BillReaderPage({
 
   const detailHref = canonicalReadHref.replace(/\/read$/, "");
 
+  // Long bills: server-render the opening sections only; <BillReader>
+  // fetches the rest from the version API after hydration. Rendered text
+  // is sent twice (HTML + RSC payload), so this keeps a 2 MB bill from
+  // becoming a 10 MB page. The legacy Bill.fullText path has no version
+  // row for the API to serve, so it always renders in full.
+  const firstRenderSections = latestVersion
+    ? sections.slice(0, firstRenderSectionCount(sections))
+    : sections;
+
   return (
     <BillReader
       bill={{
@@ -320,7 +335,8 @@ export default async function BillReaderPage({
       }}
       initialVersion={versionMeta}
       availableVersions={availableVersions}
-      initialSections={sections}
+      initialSections={firstRenderSections}
+      initialStats={readerStats(sections)}
       latestVersionCode={versionMeta.versionCode}
     />
   );

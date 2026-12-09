@@ -13,7 +13,9 @@ import type { ReaderSection } from "./reader-types";
  *
  * The outer `<section id={slug}>` stays on the depth-1 element so deep
  * links and the scroll-spy IntersectionObserver resolve by the same
- * IDs they always have. The `<details>` sits inside that wrapper.
+ * IDs they always have. The `<details>` sits inside that wrapper. As in
+ * `<SectionRenderer>`, the slug is written once and the heading path is
+ * not repeated as an attribute.
  *
  * Visual intent: the summary row is the quick-scan view — section
  * heading plus the AI caption (if any). Clicking the summary reveals
@@ -37,10 +39,8 @@ export function CollapsibleTopSection({
   return (
     <section
       id={head.slug}
-      data-section-slug={head.slug}
       data-section-depth={head.depth}
-      data-section-heading={head.heading}
-      className="bill-prose-section bill-prose-top group/section"
+      className="bill-prose-section bill-prose-top"
     >
       <details
         className="bill-prose-details"

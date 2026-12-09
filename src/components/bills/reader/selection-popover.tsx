@@ -14,9 +14,9 @@ import { ExplainPopoverContent } from "./explain-popover-content";
  * Wiring:
  *   - Subscribes to `document.selectionchange` to detect new
  *     selections.
- *   - Restricts to selections inside `<section data-section-slug=...>`
- *     elements (the bill body) — selections inside the chat drawer
- *     or other surfaces don't trigger.
+ *   - Restricts to selections inside `<section class="bill-prose-section">`
+ *     elements (the bill body, id = slug) — selections inside the chat
+ *     drawer or other surfaces don't trigger.
  *   - Requires a min length to suppress accidental triple-clicks
  *     becoming explain prompts.
  *   - Renders into `document.body` via portal so the popover isn't
@@ -69,11 +69,11 @@ export function SelectionPopover({
         ? startNode.parentElement
         : (startNode as Element);
     const sectionEl = startEl?.closest<HTMLElement>(
-      "section[data-section-slug]",
+      "section.bill-prose-section",
     );
     if (!sectionEl) return null;
 
-    const slug = sectionEl.dataset.sectionSlug ?? "";
+    const slug = sectionEl.id;
     const section = sections.find((s) => s.slug === slug);
     if (!section) return null;
 

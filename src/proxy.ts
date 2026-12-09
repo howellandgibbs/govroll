@@ -16,6 +16,11 @@ export const config = {
      * against the Hobby plan's Active CPU, and nearly all page traffic is
      * crawlers.
      *
+     * Keep pages out of this matcher: updateSession can send Set-Cookie,
+     * and several pages are cached publicly at Cloudflare
+     * (src/lib/edge-cache.ts); a response marked public must never carry
+     * one visitor's session cookie.
+     *
      * Excluded API routes never read the session: cron (bearer secret),
      * health, photos, client error reports, and the Stripe webhook.
      */

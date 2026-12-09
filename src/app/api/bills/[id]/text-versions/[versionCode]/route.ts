@@ -1,26 +1,66 @@
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { buildReaderSections } from "@/lib/bills/reader-sections";
+import { readerStats } from "@/lib/bills/reader-stats";
 import { reportError } from "@/lib/error-reporting";
 
+const gzipAsync = promisify(gzip);
+
+/** Below this a gzip round costs more than it saves. */
+const GZIP_MIN_BYTES = 1024;
+
 /**
- * Returns one bill text version's rendered sections + meta, for the
- * reader's client-side version switcher (`?v=`).
+ * JSON response, gzipped when the client accepts it. Next compresses
+ * rendered pages but not route handler bodies, and this route returns
+ * a long bill's sections — 3 MB of JSON for H.R. 1 (119th) that gzips
+ * to ~270 KB. Cloud Run bills the bytes it sends to Cloudflare, so the
+ * compression has to happen here, not at the edge.
+ */
+async function sectionsJson(request: Request, body: unknown) {
+  const json = JSON.stringify(body);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Vary: "Accept-Encoding",
+  };
+  const acceptsGzip = /\bgzip\b/i.test(
+    request.headers.get("accept-encoding") ?? "",
+  );
+  if (!acceptsGzip || json.length < GZIP_MIN_BYTES) {
+    return new Response(json, { headers });
+  }
+  headers["Content-Encoding"] = "gzip";
+  return new Response(new Uint8Array(await gzipAsync(json)), { headers });
+}
+
+/**
+ * Returns one bill text version's rendered sections + meta for the reader.
  *
- * The reader page server-renders only the *latest* version so the route
- * stays full-route ISR-cacheable (it reads no searchParams). Selecting an
- * older version in the picker fetches it here and swaps it in client-side.
- * Non-latest versions are never canonical (canonical = latest), so they do
- * not need to live in the server HTML.
+ * Two callers:
+ *   - The client-side version switcher (`?v=`). The reader page renders
+ *     only the *latest* version; selecting an older one in the picker
+ *     fetches it here and swaps it in. Non-latest versions are never
+ *     canonical (canonical = latest), so they needn't be in the server HTML.
+ *   - The rest of a long bill. The page server-renders only the first
+ *     sections past `FIRST_RENDER_TEXT_BUDGET`, and `<BillReader>` fetches
+ *     the remainder here with `?from=<count already rendered>`.
+ *
+ * `stats` always describes the whole version; `sections` starts at `from`.
  */
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string; versionCode: string }> },
 ) {
   const { id, versionCode } = await params;
   const billId = parseInt(id);
   if (Number.isNaN(billId)) {
     return NextResponse.json({ error: "Invalid bill id" }, { status: 400 });
+  }
+  const fromParam = new URL(request.url).searchParams.get("from");
+  const from = fromParam === null ? 0 : Number(fromParam);
+  if (!Number.isSafeInteger(from) || from < 0) {
+    return NextResponse.json({ error: "Invalid from" }, { status: 400 });
   }
 
   try {
@@ -54,7 +94,7 @@ export async function GET(
       );
     }
 
-    return NextResponse.json({
+    return await sectionsJson(request, {
       version: {
         id: version.id,
         versionCode: version.versionCode,
@@ -62,7 +102,8 @@ export async function GET(
         versionDate: version.versionDate,
         isSubstantive: version.isSubstantive,
       },
-      sections,
+      stats: readerStats(sections),
+      sections: from > 0 ? sections.slice(from) : sections,
     });
   } catch (error) {
     reportError(error, {
