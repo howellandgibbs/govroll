@@ -60,6 +60,8 @@ describe("proxy matcher", () => {
     "/api/account/conversations",
     "/api/ai/chat",
     "/api/user/preferences",
+    "/api/bills/9817",
+    "/api/bills/9817/summary",
   ])("runs on session-reading API route %s", (path) => {
     expect(matches(path)).toBe(true);
   });
@@ -79,6 +81,9 @@ describe("proxy matcher", () => {
     "/api/photos/P000197",
     "/api/errors/report",
     "/api/stripe/webhook",
+    // Cached publicly at Cloudflare, so a session refresh's Set-Cookie
+    // must never ride on it.
+    "/api/bills/9817/text-versions/enr",
   ])("skips %s", (path) => {
     expect(matches(path)).toBe(false);
   });

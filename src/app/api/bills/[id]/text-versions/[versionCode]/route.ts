@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { buildReaderSections } from "@/lib/bills/reader-sections";
 import { readerStats } from "@/lib/bills/reader-stats";
 import { reportError } from "@/lib/error-reporting";
+import { READER_CACHE } from "@/lib/edge-cache";
 
 const gzipAsync = promisify(gzip);
 
@@ -17,12 +18,21 @@ const GZIP_MIN_BYTES = 1024;
  * a long bill's sections — 3 MB of JSON for H.R. 1 (119th) that gzips
  * to ~270 KB. Cloud Run bills the bytes it sends to Cloudflare, so the
  * compression has to happen here, not at the edge.
+ *
+ * Cached at Cloudflare like the reader page itself (src/lib/edge-cache.ts):
+ * the body is the same for every visitor, and the rest of the largest bill
+ * is still ~1 MB gzipped, so without the cache every reader of a long bill
+ * would cost Cloud Run that much egress. Only successful responses carry
+ * the header; errors go out without it, and the cache rule bypasses those.
+ * src/proxy.ts keeps this route out of the session refresh, so no response
+ * here can carry a visitor's Set-Cookie.
  */
 async function sectionsJson(request: Request, body: unknown) {
   const json = JSON.stringify(body);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Vary: "Accept-Encoding",
+    ...Object.fromEntries(READER_CACHE.map(({ key, value }) => [key, value])),
   };
   const acceptsGzip = /\bgzip\b/i.test(
     request.headers.get("accept-encoding") ?? "",
