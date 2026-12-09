@@ -22,8 +22,10 @@ export const config = {
      * one visitor's session cookie.
      *
      * Excluded API routes never read the session: cron (bearer secret),
-     * health, photos, client error reports, and the Stripe webhook.
+     * health, photos, client error reports, the Stripe webhook, and bill
+     * text versions. That last one is also cached publicly at Cloudflare,
+     * so it must stay out for the same reason pages do.
      */
-    "/api/((?!cron/|health|photos/|errors/|stripe/webhook).*)",
+    "/api/((?!cron/|health|photos/|errors/|stripe/webhook|bills/[0-9]+/text-versions/).*)",
   ],
 };

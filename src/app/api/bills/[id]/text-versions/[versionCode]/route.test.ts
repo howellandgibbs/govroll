@@ -111,4 +111,38 @@ describe("GET /api/bills/[id]/text-versions/[versionCode]", () => {
     findFirstMock.mockResolvedValue(null);
     expect((await call()).status).toBe(404);
   });
+
+  it("lets Cloudflare cache a successful response like the reader page", async () => {
+    // Every visitor gets the same sections, and the rest of a long bill is
+    // up to ~1 MB gzipped, so a cache miss per reader would be egress.
+    for (const headers of [{}, { "accept-encoding": "gzip" }] as Record<
+      string,
+      string
+    >[]) {
+      const res = await call("?from=1", headers);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe(
+        "public, max-age=0, s-maxage=3600",
+      );
+      expect(res.headers.get("cloudflare-cdn-cache-control")).toMatch(
+        /^max-age=3600, stale-while-revalidate=/,
+      );
+    }
+  });
+
+  it("never marks an error response cacheable", async () => {
+    findFirstMock.mockResolvedValue(null);
+    const missing = await call();
+    expect(missing.headers.get("cache-control")).toBeNull();
+    expect(missing.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+
+    const badFrom = await call("?from=-1");
+    expect(badFrom.status).toBe(400);
+    expect(badFrom.headers.get("cache-control")).toBeNull();
+
+    findFirstMock.mockRejectedValue(new Error("db down"));
+    const failed = await call();
+    expect(failed.status).toBe(500);
+    expect(failed.headers.get("cache-control")).toBeNull();
+  });
 });
