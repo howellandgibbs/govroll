@@ -61,10 +61,11 @@ export const CURSOR_STALE_HOURS: Record<string, number> = {
 };
 
 /** Hours a rotating backfill's newest progress stamp may lag before we treat
- *  it as silently stalled (running but not advancing). Same headroom as the
- *  cursors: under GitHub's Oct 2026 cadence a 6h limit paged with nothing
- *  wrong (2026-10-27). refresh-bill-metadata now runs every 2h on the tick. */
-export const BACKFILL_STALE_HOURS = 12;
+ *  it as silently stalled (running but not advancing). refresh-bill-metadata
+ *  runs every 4h, so this is six runs in a row that refreshed nothing. Fewer
+ *  would page on a Congress.gov outage: for most of Dec 5–7 2026 a run got
+ *  one or two bills through in its first 90s, or none. */
+export const BACKFILL_STALE_HOURS = 24;
 
 export interface CursorSignal {
   key: string;
