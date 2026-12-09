@@ -11,7 +11,7 @@ name: Deploy
 # (--no-invoker-iam-check), so there is no --allow-unauthenticated here: the
 # howellandgibbs.com org blocks `allUsers` grants.
 #
-# Never pass --ingress here. The $0 spend kill switch stops the site by
+# Never pass --ingress here. The spend kill switch ($1 a month) stops the site by
 # setting the service's ingress to internal-only, and `gcloud run deploy`
 # without --ingress keeps whatever is set, so a merge can't quietly bring a
 # stopped site back. While ingress is not `all`, the deploy still rolls out

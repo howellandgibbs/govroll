@@ -364,7 +364,7 @@ export function evaluateCronJobs(
 /** The cron fleet's monthly budget of busy seconds: 40% of the 180,000
  *  vCPU-seconds Cloud Run gives free each month (1 vCPU per instance, and the
  *  free tier is shared by every project on the billing account). The billing
- *  kill switch stops the whole site at the first cent, so a schedule change
+ *  kill switch stops the whole site once the month passes $1, so a schedule change
  *  that drifts toward the free tier must page long before it gets there. */
 export const CRON_BUSY_BUDGET_SECONDS = 72_000;
 
