@@ -661,12 +661,127 @@
     display: inline-flex;
   }
 }
-.group\/section:hover .bill-prose-ask-ai,
+.bill-prose-section:hover .bill-prose-ask-ai,
 .bill-prose-ask-ai:focus-visible,
 .bill-prose-ask-ai:hover {
   opacity: 1;
   background-color: color-mix(in srgb, var(--color-sapphire) 9%, transparent);
   color: var(--color-sapphire-deep);
+}
+
+/* -------------------------------------------------------------------- */
+/* Reader outline rows (outline-tree.tsx), keyed by data-depth,          */
+/* data-marker and aria-current instead of per-row utility classes and   */
+/* inline styles: a long bill has thousands of rows, and the repeated    */
+/* class/style strings were a third of the reader page's HTML.           */
+/* Depth N indents 0.75rem per level (capped at 5 in the markup); the    */
+/* tree guide sits 0.5rem left of each row's text.                       */
+/* -------------------------------------------------------------------- */
+.reader-outline > li {
+  position: relative;
+}
+.reader-outline > li + li {
+  margin-top: 0.125rem;
+}
+.reader-outline a {
+  position: relative;
+  display: block;
+  padding: 0.25rem 0.5rem 0.25rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--color-ink-muted);
+  transition:
+    color 150ms cubic-bezier(0.4, 0, 0.2, 1),
+    background-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.reader-outline a:hover {
+  background-color: color-mix(in oklab, var(--color-muted) 60%, transparent);
+  color: var(--color-ink);
+}
+.reader-outline a > span:first-child {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.reader-outline > li[data-depth="1"] > a > span:first-child {
+  font-weight: 600;
+}
+.reader-outline > li[data-marker] > a {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  color: color-mix(in oklab, var(--color-ink-muted) 70%, transparent);
+}
+.reader-outline > li[data-marker] > a:hover {
+  background-color: color-mix(in oklab, var(--color-muted) 50%, transparent);
+  color: var(--color-ink);
+}
+.reader-outline > li[data-marker] > a > span:first-child {
+  font-weight: 400;
+}
+.reader-outline > li > a[aria-current] {
+  color: var(--color-ink);
+}
+.reader-outline > li > a[aria-current]:hover {
+  background-color: transparent;
+}
+/* Current-position marker — the reader's "you are here". Gold means
+   "here, now"; this bar is the one gold element in the outline view. */
+.reader-outline > li > a[aria-current]::before {
+  content: "";
+  position: absolute;
+  top: 0.25rem;
+  bottom: 0.25rem;
+  left: 0;
+  width: 3px;
+  background-color: var(--color-gold);
+}
+/* Tree guide — a faint vertical bar for depth ≥ 2 so the sidebar shows
+   the same nesting the body does. */
+.reader-outline > li:not([data-depth="1"])::before {
+  content: "";
+  position: absolute;
+  top: 0.25rem;
+  bottom: 0.25rem;
+  width: 1px;
+  background-color: var(--color-rule);
+}
+.reader-outline > li[data-depth="2"] > a {
+  padding-left: 1.5rem;
+}
+.reader-outline > li[data-depth="2"]::before {
+  left: 1rem;
+}
+.reader-outline > li[data-depth="3"] > a {
+  padding-left: 2.25rem;
+}
+.reader-outline > li[data-depth="3"]::before {
+  left: 1.75rem;
+}
+.reader-outline > li[data-depth="4"] > a {
+  padding-left: 3rem;
+}
+.reader-outline > li[data-depth="4"]::before {
+  left: 2.5rem;
+}
+.reader-outline > li[data-depth="5"] > a {
+  padding-left: 3.75rem;
+}
+.reader-outline > li[data-depth="5"]::before {
+  left: 3.25rem;
+}
+.reader-outline-caption {
+  display: -webkit-box;
+  margin-top: 0.125rem;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 0.75rem;
+  line-height: 1.375;
+  font-style: italic;
+  font-weight: 400;
+  color: var(--color-ink-muted);
 }
 
 /* Force text selection on bill body. iOS Safari occasionally refuses

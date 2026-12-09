@@ -8,10 +8,11 @@ import type { ReaderSection } from "@/components/bills/reader/reader-types";
  * reader renders — each parsed section with its stable slug, visual depth,
  * and AI caption (if any) attached.
  *
- * Shared by the reader RSC page (which server-renders the latest version
- * for full-route ISR) and the version-fetch API route (which serves older
- * versions for the client-side `?v=` switcher), so both paths produce
- * byte-identical section shapes from the same inputs.
+ * Shared by the reader RSC page (which server-renders the latest version)
+ * and the version-fetch API route (which serves older versions for the
+ * client-side `?v=` switcher, and the rest of a long bill the page didn't
+ * server-render), so both paths produce identical section shapes — and
+ * identical slugs and indexes — from the same inputs.
  *
  * `sectionCaptions` is the version's stored caption JSON (`unknown` because
  * Prisma types Json columns loosely); non-array values degrade to "no
@@ -30,10 +31,19 @@ export function buildReaderSections(
     : [];
   const captionMap = new Map(captions.map((c) => [c.sectionId, c.caption]));
 
-  return parsed.map((s, i) => ({
-    ...s,
-    slug: slugs[i],
-    depth: pathFromHeading(s.heading).length,
-    caption: captionMap.get(slugs[i]) ?? null,
-  }));
+  // Built field by field rather than spreading the parsed section: every
+  // field here is serialized into the page's RSC payload for every section,
+  // so the parser's `sectionRef` stays behind and a missing caption is
+  // omitted rather than sent as `null`.
+  return parsed.map((s, i) => {
+    const section: ReaderSection = {
+      heading: s.heading,
+      content: s.content,
+      slug: slugs[i],
+      depth: pathFromHeading(s.heading).length,
+    };
+    const caption = captionMap.get(slugs[i]);
+    if (caption) section.caption = caption;
+    return section;
+  });
 }

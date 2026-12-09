@@ -23,12 +23,18 @@ import { useScrollSpy } from "./scroll-spy";
  *     sidebar and the article share the same mental model.
  *   - Marker-only entries (bare `(1)`, `(A)`) render dimmer and
  *     smaller — they're navigation anchors, not content landmarks.
+ *
+ * All of that styling lives in globals.css (`.reader-outline`), keyed by
+ * `data-depth`, `data-marker` and `aria-current`, not in per-row utility
+ * classes and inline styles: a long bill has thousands of rows, and
+ * ~300 bytes of repeated class and style strings per row made the
+ * outline a third of the reader page's HTML.
  */
 export interface OutlineEntry {
   slug: string;
   heading: string;
   depth: number;
-  caption: string | null;
+  caption?: string;
 }
 
 export function OutlineTree({
@@ -55,62 +61,31 @@ export function OutlineTree({
 
   return (
     <nav aria-label="Bill outline" className={className}>
-      <ol className="space-y-0.5">
+      <ol className="reader-outline">
         {entries.map((entry) => {
           const isActive = entry.slug === activeSlug;
-          const isMarkerOnly =
-            entry.depth >= 2 &&
-            /^\([^)]+\)\s*$/.test(lastSegmentOf(entry.heading));
-          const indent = depthToIndent(entry.depth);
           const lastSegment = lastSegmentOf(entry.heading);
+          const isMarkerOnly =
+            entry.depth >= 2 && /^\([^)]+\)\s*$/.test(lastSegment);
 
           return (
-            <li key={entry.slug} className="relative">
-              {/* Tree guide — a faint vertical bar for depth ≥ 2 so the
-                  sidebar shows the same nesting the body does. */}
-              {entry.depth >= 2 ? (
-                <span
-                  aria-hidden
-                  className="bg-rule absolute top-1 bottom-1 w-px"
-                  style={{ left: `${indent - 0.5}rem` }}
-                />
-              ) : null}
+            <li
+              key={entry.slug}
+              // Indent steps stop at depth 5 so deep clauses don't run off
+              // the 280px rail.
+              data-depth={Math.min(entry.depth, 5)}
+              data-marker={isMarkerOnly ? "" : undefined}
+            >
               <a
                 ref={isActive ? activeRowRef : undefined}
                 href={`#${entry.slug}`}
-                className={[
-                  "relative block py-1 transition-colors",
-                  isMarkerOnly ? "text-xs" : "text-sm",
-                  isActive
-                    ? "text-ink"
-                    : isMarkerOnly
-                      ? "text-ink-muted/70 hover:bg-muted/50 hover:text-ink"
-                      : "text-ink-muted hover:bg-muted/60 hover:text-ink",
-                ].join(" ")}
-                style={{ paddingLeft: `${indent}rem`, paddingRight: "0.5rem" }}
+                // Also draws the gold "you are here" bar (globals.css).
                 aria-current={isActive ? "true" : undefined}
-                onClick={() => onItemClick?.()}
+                onClick={onItemClick}
               >
-                {/* Current-position marker — the reader's "you are here".
-                    Gold means "here, now"; this bar is the one gold
-                    element in the outline view. */}
-                {isActive ? (
-                  <span
-                    aria-hidden
-                    className="bg-gold absolute top-1 bottom-1 left-0 w-[3px]"
-                  />
-                ) : null}
-                <span
-                  className={[
-                    "block truncate",
-                    isMarkerOnly ? "font-normal" : "font-medium",
-                    entry.depth === 1 ? "font-semibold" : "",
-                  ].join(" ")}
-                >
-                  {lastSegment}
-                </span>
+                <span>{lastSegment}</span>
                 {entry.caption ? (
-                  <span className="text-ink-muted mt-0.5 line-clamp-2 block text-xs leading-snug font-normal italic">
+                  <span className="reader-outline-caption">
                     {entry.caption}
                   </span>
                 ) : null}
@@ -121,13 +96,6 @@ export function OutlineTree({
       </ol>
     </nav>
   );
-}
-
-function depthToIndent(depth: number): number {
-  // Stepped indent: each level adds 0.75rem, capped at depth 5 so deep
-  // clauses don't run off the 280px rail.
-  const cappedDepth = Math.min(depth, 5);
-  return 0.75 + (cappedDepth - 1) * 0.75;
 }
 
 /**
