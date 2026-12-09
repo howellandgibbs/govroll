@@ -4,6 +4,7 @@ import type { Metadata } from "next";
 import { prisma } from "@/lib/prisma";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { buildReaderSections } from "@/lib/bills/reader-sections";
+import { firstRenderSectionCount, readerStats } from "@/lib/bills/reader-stats";
 import { maybeFetchBillTextInBackground } from "@/lib/on-demand-bill-text";
 import { getCurrentCongress } from "@/lib/momentum";
 import {
@@ -309,6 +310,15 @@ export default async function BillReaderPage({
 
   const detailHref = canonicalReadHref.replace(/\/read$/, "");
 
+  // Long bills: server-render the opening sections only; <BillReader>
+  // fetches the rest from the version API after hydration. Rendered text
+  // is sent twice (HTML + RSC payload), so this keeps a 2 MB bill from
+  // becoming a 10 MB page. The legacy Bill.fullText path has no version
+  // row for the API to serve, so it always renders in full.
+  const firstRenderSections = latestVersion
+    ? sections.slice(0, firstRenderSectionCount(sections))
+    : sections;
+
   return (
     <BillReader
       bill={{
@@ -325,7 +335,8 @@ export default async function BillReaderPage({
       }}
       initialVersion={versionMeta}
       availableVersions={availableVersions}
-      initialSections={sections}
+      initialSections={firstRenderSections}
+      initialStats={readerStats(sections)}
       latestVersionCode={versionMeta.versionCode}
     />
   );

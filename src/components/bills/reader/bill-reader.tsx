@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ExternalLink } from "lucide-react";
 
 import { SectionRenderer } from "./section-renderer";
@@ -14,21 +21,48 @@ import { SelectionPopover } from "./selection-popover";
 import { ReaderInteractive } from "./reader-interactive";
 import { ReaderHeaderMeta } from "./reader-header-meta";
 import { congressGovBillTextUrl } from "@/lib/bills/url";
+import { readingMinutes, shouldAutoExpand } from "@/lib/bills/reader-stats";
 import type {
   ReaderBillMeta,
   ReaderSection,
+  ReaderStats,
   ReaderVersionListEntry,
   ReaderVersionMeta,
 } from "./reader-types";
+
+/** `/api/bills/[id]/text-versions/[versionCode]` response body. */
+interface VersionResponse {
+  version: Omit<ReaderVersionMeta, "versionDate"> & { versionDate: string };
+  stats: ReaderStats;
+  sections: ReaderSection[];
+}
+
+async function fetchVersion(
+  billId: number,
+  versionCode: string,
+  from: number,
+  signal?: AbortSignal,
+): Promise<VersionResponse> {
+  const query = from > 0 ? `?from=${from}` : "";
+  const res = await fetch(
+    `/api/bills/${billId}/text-versions/${encodeURIComponent(versionCode)}${query}`,
+    { signal },
+  );
+  if (!res.ok) throw new Error(`text version fetch failed: ${res.status}`);
+  return (await res.json()) as VersionResponse;
+}
 
 /**
  * Client shell for the bill reader.
  *
  * The RSC page server-renders the *latest* text-bearing version into this
- * component's initial props, so the full bill text is in the initial HTML
- * (SEO) and the whole route stays full-route ISR-cacheable — the page no
- * longer reads `searchParams`, which previously opted it into dynamic
- * rendering and defeated the documented 1-hour cache.
+ * component's initial props, so the bill text is in the initial HTML (SEO).
+ * For a long bill that is only the opening sections (see
+ * `FIRST_RENDER_TEXT_BUDGET`): `initialStats` describes the whole version,
+ * and after hydration this component fetches the remaining sections from
+ * `/api/bills/[id]/text-versions/[versionCode]?from=` and appends them.
+ * The outline, scroll-spy and deep links all follow `sections`, so they
+ * fill in when the rest arrives.
  *
  * Version switching (`?v=`) and the section deep link (`?section=`) are
  * handled here on the client:
@@ -45,38 +79,42 @@ export function BillReader({
   initialVersion,
   availableVersions,
   initialSections,
+  initialStats,
   latestVersionCode,
 }: {
   bill: ReaderBillMeta;
   initialVersion: ReaderVersionMeta;
   availableVersions: ReaderVersionListEntry[];
+  /** The sections the server rendered: all of them, or the opening ones. */
   initialSections: ReaderSection[];
+  /** Whole-version figures, including sections not yet loaded. */
+  initialStats: ReaderStats;
   /** versionCode of the server-rendered latest version — the canonical
    *  URL carries no `?v=`, every other version does. */
   latestVersionCode: string;
 }) {
   const [sections, setSections] = useState(initialSections);
+  const [stats, setStats] = useState(initialStats);
   const [version, setVersion] = useState(initialVersion);
   const [loadingVersionCode, setLoadingVersionCode] = useState<string | null>(
     null,
   );
+  // Which version `sections` holds, readable from async callbacks without
+  // re-subscribing them on every switch.
+  const shownVersionCode = useRef(initialVersion.versionCode);
+  const [restFailed, setRestFailed] = useState(false);
+  const [restAttempt, setRestAttempt] = useState(0);
+  const complete = sections.length >= stats.sectionCount;
 
   const loadVersion = useCallback(
     async (versionCode: string, pushHistory: boolean) => {
       if (versionCode === version.versionCode) return;
       setLoadingVersionCode(versionCode);
       try {
-        const res = await fetch(
-          `/api/bills/${bill.id}/text-versions/${encodeURIComponent(versionCode)}`,
-        );
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          version: Omit<ReaderVersionMeta, "versionDate"> & {
-            versionDate: string;
-          };
-          sections: ReaderSection[];
-        };
+        const data = await fetchVersion(bill.id, versionCode, 0);
+        shownVersionCode.current = versionCode;
         setSections(data.sections);
+        setStats(data.stats);
         setVersion({
           ...data.version,
           versionDate: new Date(data.version.versionDate),
@@ -104,6 +142,50 @@ export function BillReader({
     },
     [bill.id, latestVersionCode, version.versionCode],
   );
+
+  // The rest of a long bill: the server rendered the opening sections, so
+  // fetch the remainder once hydrated and append it. Rendered in a
+  // transition so thousands of new sections don't block input. A version
+  // switch mid-flight aborts it (cleanup on `version.versionCode`).
+  useEffect(() => {
+    if (complete) return;
+    const versionCode = version.versionCode;
+    const from = sections.length;
+    const expectedTotal = stats.sectionCount;
+    const controller = new AbortController();
+    (async () => {
+      let data = await fetchVersion(
+        bill.id,
+        versionCode,
+        from,
+        controller.signal,
+      );
+      // The stored text changed since the page rendered (a re-ingest or a
+      // parser change in a deploy), so the indexes no longer line up:
+      // replace the whole version instead of appending.
+      const aligned = data.stats.sectionCount === expectedTotal;
+      if (!aligned) {
+        data = await fetchVersion(bill.id, versionCode, 0, controller.signal);
+      }
+      if (shownVersionCode.current !== versionCode) return;
+      startTransition(() => {
+        setSections((prev) =>
+          aligned ? [...prev.slice(0, from), ...data.sections] : data.sections,
+        );
+        setStats(data.stats);
+      });
+    })().catch(() => {
+      if (!controller.signal.aborted) setRestFailed(true);
+    });
+    return () => controller.abort();
+  }, [
+    bill.id,
+    complete,
+    restAttempt,
+    sections.length,
+    stats.sectionCount,
+    version.versionCode,
+  ]);
 
   // A `?v=` on first load points at a non-latest version (the server
   // rendered the latest), so fetch and swap it in once on mount.
@@ -145,15 +227,15 @@ export function BillReader({
     () => sections.map((s) => ({ slug: s.slug, heading: s.heading })),
     [sections],
   );
-  const minutes = useMemo(() => readingMinutes(sections), [sections]);
   const groups = useMemo(() => groupByTopLevel(sections), [sections]);
-  const autoExpandAll = useMemo(() => shouldAutoExpand(sections), [sections]);
+  const minutes = readingMinutes(stats);
+  const autoExpandAll = shouldAutoExpand(stats);
 
   const congressGovUrl = congressGovBillTextUrl({ billId: bill.billId });
 
   return (
     <ScrollSpyProvider slugsInOrder={slugsInOrder}>
-      <DeepLinkScroller />
+      <DeepLinkScroller ready={complete} />
       <SelectionPopover billId={bill.id} sections={breadcrumbSections} />
 
       <ReaderInteractive
@@ -182,12 +264,16 @@ export function BillReader({
                 bill={bill}
                 version={version}
                 availableVersions={availableVersions}
-                sectionCount={sections.length}
+                sectionCount={stats.sectionCount}
                 readingMinutes={minutes}
                 onVersionChange={(code) => loadVersion(code, true)}
                 pending={loadingVersionCode !== null}
                 expandCollapseSlot={
-                  groups.length > 1 ? <ExpandCollapseAll /> : null
+                  // Keyed by section count so it re-subscribes to the
+                  // <details> groups that arrive with the rest of the bill.
+                  groups.length > 1 ? (
+                    <ExpandCollapseAll key={sections.length} />
+                  ) : null
                 }
               />
 
@@ -214,6 +300,19 @@ export function BillReader({
                 })}
               </article>
 
+              {complete ? null : (
+                <RestOfBillNotice
+                  shown={sections.length}
+                  total={stats.sectionCount}
+                  failed={restFailed}
+                  onRetry={() => {
+                    setRestFailed(false);
+                    setRestAttempt((n) => n + 1);
+                  }}
+                  congressGovUrl={congressGovUrl}
+                />
+              )}
+
               {congressGovUrl && (
                 <SourceFooter congressGovUrl={congressGovUrl} />
               )}
@@ -222,6 +321,57 @@ export function BillReader({
         </div>
       </ReaderInteractive>
     </ScrollSpyProvider>
+  );
+}
+
+/**
+ * Shown under a long bill's text until the sections the server didn't
+ * render have loaded. Without JavaScript it stays put, so it says where
+ * the full text is rather than promising it will appear.
+ */
+function RestOfBillNotice({
+  shown,
+  total,
+  failed,
+  onRetry,
+  congressGovUrl,
+}: {
+  shown: number;
+  total: number;
+  failed: boolean;
+  onRetry: () => void;
+  congressGovUrl: string | null;
+}) {
+  return (
+    <div
+      role="status"
+      className="text-ink-muted bill-prose-meta border-rule mt-8 border-t pt-4 text-sm"
+    >
+      <p>
+        Showing the first {shown.toLocaleString("en-US")} of{" "}
+        {total.toLocaleString("en-US")} sections.{" "}
+        {failed ? (
+          <>
+            The rest didn&apos;t load.{" "}
+            <button
+              type="button"
+              onClick={onRetry}
+              className="hover:text-ink underline underline-offset-2"
+            >
+              Try again
+            </button>
+          </>
+        ) : (
+          "Loading the rest…"
+        )}
+      </p>
+      {congressGovUrl && (
+        <p className="mt-1">
+          The full text is also on{" "}
+          <SourceFooterLink href={congressGovUrl} label="Congress.gov" />.
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -260,23 +410,6 @@ function SourceFooterLink({ href, label }: { href: string; label: string }) {
   );
 }
 
-/**
- * Rough reading-time estimate. ~250 words/min is the conventional
- * average; legal text reads slower, but this is an orientation cue,
- * not a budget.
- */
-function readingMinutes(sections: ReaderSection[]): number {
-  const words = countWords(sections);
-  return Math.max(1, Math.round(words / 250));
-}
-
-function countWords(sections: ReaderSection[]): number {
-  return sections.reduce(
-    (sum, s) => sum + s.content.split(/\s+/).filter(Boolean).length,
-    0,
-  );
-}
-
 interface TopLevelGroup {
   /** The depth-1 "head" section. May be null only when the bill begins
    *  with deeper sections before any depth-1 heading — a parser quirk
@@ -307,21 +440,4 @@ function groupByTopLevel(sections: ReaderSection[]): TopLevelGroup[] {
     }
   }
   return groups;
-}
-
-/**
- * Short bills read better fully expanded — the scroll cost is trivial
- * and readers see the whole thing at once. Long bills collapse by
- * default so the page doesn't feel overwhelming; the summary rail and
- * the AI captions on each collapsed group give readers enough to pick
- * what to expand.
- *
- * Thresholds: ≤12 groups OR ≤3,000 words of body text. Either of those
- * tends to mean the bill fits in a few screens at normal reading speed.
- */
-function shouldAutoExpand(sections: ReaderSection[]): boolean {
-  const topLevelCount = sections.filter((s) => s.depth === 1).length;
-  if (topLevelCount === 0) return true;
-  if (topLevelCount <= 12) return true;
-  return countWords(sections) <= 3000;
 }
