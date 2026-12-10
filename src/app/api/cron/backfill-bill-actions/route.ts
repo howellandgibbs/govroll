@@ -9,6 +9,7 @@ import { reportError } from "@/lib/error-reporting";
 import {
   PASSAGE_VOTE_CATEGORIES,
   PRE_PASSAGE_STATUSES,
+  STATUS_LAG_LOOKBACK_DAYS,
 } from "@/lib/ingest-health";
 
 /**
@@ -47,6 +48,13 @@ const TIMEOUT_MS = 55_000;
 // the pool. 6h is short enough that a chamber vote shows up the same
 // day, long enough that the ~5k live bills don't hammer congress.gov.
 const REFRESH_COOLDOWN_HOURS = 6;
+// A bill whose chamber just passed it in a recorded vote, but whose status
+// hasn't caught up, is retried every run instead: Congress.gov often lists
+// the passage hours after the roll call (S. 675's 390–31 House vote on Dec
+// 9 2026 appeared 15 hours later), and under the 6h cooldown the fix then
+// waited up to 6 more hours for the bill's next turn. Under an hour, so the
+// hourly run never misses by the few seconds a refresh takes.
+const VOTED_RETRY_MINUTES = 45;
 // Latest-action evidence (see the evidence pass below) gets at most this
 // many slots per run, so a large backlog drains steadily without starving
 // the routine refresh of live bills.
@@ -95,6 +103,14 @@ export async function GET(request: Request) {
   const cooldownCutoff = new Date(
     Date.now() - REFRESH_COOLDOWN_HOURS * 60 * 60 * 1000,
   );
+  const votedRetryCutoff = new Date(Date.now() - VOTED_RETRY_MINUTES * 60_000);
+  // Only votes the ingest-health watchdog still checks get the fast retry.
+  // An older mismatch is one the action log can't explain (a vote linked to
+  // the wrong stage, say); retrying it every hour would only crowd out the
+  // routine pass.
+  const recentVoteSince = new Date(
+    Date.now() - STATUS_LAG_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
+  );
 
   type BatchRow = {
     id: number;
@@ -114,22 +130,28 @@ export async function GET(request: Request) {
   // bills specifically because their status didn't advance, so the
   // tier filter we use below would hide them from the normal pool.
   // Cap the priority pull so it can't fully starve the routine
-  // refresh — we still want fresh bills cycling through.
+  // refresh — we still want fresh bills cycling through. A bill whose
+  // passing vote is recent waits VOTED_RETRY_MINUTES between refreshes;
+  // one whose vote is older waits the routine cooldown.
   const priorityLimit = Math.min(limit, 10);
   const priorityRows = await prisma.$queryRaw<BatchRow[]>`
     SELECT b.id, b."billId", b."billType", b."currentStatus",
            b."currentStatusDate", b."latestActionText", b."latestActionDate"
     FROM "Bill" b
     WHERE b."currentStatus" IN (${Prisma.join(PRE_PASSAGE_STATUSES)})
-      AND (
-        b."lastActionRefreshAt" IS NULL
-        OR b."lastActionRefreshAt" < ${cooldownCutoff}
-      )
       AND EXISTS (
         SELECT 1 FROM "RepresentativeVote" rv
         WHERE rv."billId" = b.id
           AND rv.category IN (${Prisma.join(PASSAGE_VOTE_CATEGORIES)})
           AND rv."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
+          AND (
+            b."lastActionRefreshAt" IS NULL
+            OR b."lastActionRefreshAt" < ${cooldownCutoff}
+            OR (
+              b."lastActionRefreshAt" < ${votedRetryCutoff}
+              AND rv."votedAt" >= ${recentVoteSince}
+            )
+          )
       )
     ORDER BY b."lastActionRefreshAt" ASC NULLS FIRST, b."currentStatusDate" ASC
     LIMIT ${priorityLimit};

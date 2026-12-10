@@ -471,6 +471,96 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     expect(body.processed).toBe(1);
   });
 
+  describe("retry wait for a bill with a passing vote", () => {
+    const MINUTE_MS = 60_000;
+    const HOUR_MS = 60 * MINUTE_MS;
+
+    /**
+     * A DEAD-tier bill (so only the priority pass can pick it) still shown
+     * as introduced after a passage vote, last refreshed `refreshedAgoMs`
+     * ago, before Congress.gov listed the vote.
+     */
+    async function seedVotedBill(
+      number: number,
+      votedAgoMs: number,
+      refreshedAgoMs: number,
+    ) {
+      const bill = await seedBill({
+        billId: `house_bill-${number}-119`,
+        billType: "house_bill",
+        currentStatus: "introduced",
+        currentStatusDate: new Date("2025-01-03"),
+        momentumTier: "DEAD",
+        lastActionRefreshAt: new Date(Date.now() - refreshedAgoMs),
+      });
+      const member = await seedRepresentative();
+      await getTestPrisma().representativeVote.create({
+        data: {
+          representativeId: member.id,
+          billId: bill.id,
+          vote: "Yea",
+          rollCallNumber: number,
+          chamber: "house",
+          votedAt: new Date(Date.now() - votedAgoMs),
+          category: "passage",
+        },
+      });
+      server.use(
+        http.get(
+          `https://api.congress.gov/v3/bill/119/hr/${number}/actions`,
+          () =>
+            HttpResponse.json({
+              actions: [INTRODUCED],
+              pagination: { count: 1 },
+            }),
+        ),
+      );
+      return bill;
+    }
+
+    it("retries a recent vote after 45 minutes, not 6 hours", async () => {
+      // S. 675, Dec 2026: refreshed 7 minutes before Congress.gov listed
+      // the House vote, then left for 6 hours under the routine cooldown.
+      const bill = await seedVotedBill(9101, 20 * HOUR_MS, 50 * MINUTE_MS);
+      const before = Date.now();
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.priorityProcessed).toBe(1);
+
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.lastActionRefreshAt!.getTime()).toBeGreaterThanOrEqual(
+        before,
+      );
+    });
+
+    it("doesn't retry a recent vote refreshed under 45 minutes ago", async () => {
+      await seedVotedBill(9102, 20 * HOUR_MS, 10 * MINUTE_MS);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.priorityProcessed).toBe(0);
+      expect(body.processed).toBe(0);
+    });
+
+    it("keeps the 6-hour cooldown for a vote older than the watchdog's window", async () => {
+      // A mismatch this old is one the action log can't explain; retrying
+      // it hourly would only crowd out the routine pass.
+      await seedVotedBill(9103, 30 * 24 * HOUR_MS, 50 * MINUTE_MS);
+      const due = await seedVotedBill(9104, 30 * 24 * HOUR_MS, 7 * HOUR_MS);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.priorityProcessed).toBe(1);
+
+      const refreshed = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: due.id },
+      });
+      expect(refreshed.lastActionRefreshAt!.getTime()).toBeGreaterThan(
+        Date.now() - MINUTE_MS,
+      );
+    });
+  });
+
   it("evidence pass reconciles a signed law that was tiered DEAD at 'introduced'", async () => {
     // The Laken Riley Act shape: imported after it was signed, computed
     // DEAD on arrival, never action-refreshed — so neither the routine
