@@ -71,9 +71,11 @@ export function ExplainPopoverContent({
           explanation: null,
           cached: false,
           errorMessage:
-            data.message ??
-            data.error ??
-            `Could not load explanation (${res.status}).`,
+            res.status === 401
+              ? "Sign in to have AI explain a passage."
+              : (data.message ??
+                data.error ??
+                `Could not load explanation (${res.status}).`),
         });
         return;
       }

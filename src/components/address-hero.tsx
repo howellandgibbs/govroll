@@ -27,13 +27,15 @@ export function AddressHero() {
   };
 
   return (
-    <div className="bg-sand relative flex h-[calc(100dvh-3.5rem)] flex-col items-center justify-center px-4">
+    <div className="bg-sand relative flex min-h-[calc(100dvh-3.5rem)] flex-col items-center justify-center px-4 py-8">
       <div className="w-full max-w-xl space-y-10 text-center">
         <div className="space-y-5">
           <p className="text-sapphire-deep text-[11px] font-bold tracking-[0.18em] uppercase">
             Find your representatives
           </p>
-          <h1 className="text-ink text-5xl leading-[1.02] font-bold sm:text-6xl">
+          {/* Scales with the screen: "representatives" at 48px is wider than a
+              phone. */}
+          <h1 className="text-ink text-[min(9.5vw,3rem)] leading-[1.02] font-bold sm:text-6xl">
             See what your
             <br />
             representatives

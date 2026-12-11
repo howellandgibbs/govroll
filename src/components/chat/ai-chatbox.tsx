@@ -214,7 +214,7 @@ export function AiChatbox({
   onClearSectionContext?: () => void;
   suggestedQuestions?: string[];
 }) {
-  const { user } = useAuth();
+  const { user, authState } = useAuth();
   const userId = user?.id;
   const { address } = useAddress();
 
@@ -519,6 +519,30 @@ export function AiChatbox({
   );
 
   if (!user) {
+    // Opened by the parent's button, so the prompt has to appear where that
+    // button promised: in the panel. Inline, it lands below the bill's text.
+    if (hideInlineTrigger) {
+      return (
+        <Sheet open={open} onOpenChange={setOpen}>
+          <SheetContent width={width}>
+            <SheetHeader>
+              <SheetTitle>Ask AI About This Bill</SheetTitle>
+              <SheetDescription>
+                Plain-language answers with direct quotes from the bill text.
+              </SheetDescription>
+            </SheetHeader>
+            {authState !== "loading" && (
+              <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+                <p className="text-foreground text-base font-medium">
+                  Sign in or sign up to ask questions about this bill.
+                </p>
+                <Button onClick={onSignUp}>Sign in or sign up</Button>
+              </div>
+            )}
+          </SheetContent>
+        </Sheet>
+      );
+    }
     return (
       <div className="text-muted-foreground text-base">
         <button

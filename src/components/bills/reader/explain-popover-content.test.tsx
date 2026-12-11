@@ -205,6 +205,19 @@ describe("<ExplainPopoverContent> — error path", () => {
     ).toBeInTheDocument();
   });
 
+  it("asks a signed-out visitor to sign in", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ error: "Unauthorized" }, 401),
+    );
+
+    render(<ExplainPopoverContent request={REQUEST} />);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Explain in plain English/i }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^Sign in to/);
+  });
+
   it("renders network error message + Try again on fetch rejection", async () => {
     fetchMock.mockRejectedValueOnce(new Error("Network unreachable"));
 

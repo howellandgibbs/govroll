@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { AuthModal } from "@/components/auth/auth-modal";
 import {
   AiChatbox,
   type ChatSectionContext,
@@ -13,7 +14,7 @@ import { pathFromHeading } from "@/lib/section-slug";
 import type { OutlineEntry } from "./outline-tree";
 
 /**
- * Owns the reader's sheet open states (outline + chat) and renders
+ * Owns the reader's open states (outline, chat, sign-in) and renders
  * the desktop / mobile triggers + sheets cohesively. Exists because:
  *
  *   - The desktop floating "Ask AI" button and the mobile bottom-bar
@@ -39,6 +40,7 @@ export function ReaderInteractive({
 }) {
   const [chatOpen, setChatOpen] = useState(false);
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
   const [sectionContext, setSectionContext] =
     useState<ChatSectionContext | null>(null);
   // Latest entries for the delegated click handler below, which is bound
@@ -108,9 +110,16 @@ export function ReaderInteractive({
         mode="reader"
         controlledOpen={chatOpen}
         onOpenChange={setChatOpen}
+        onSignUp={() => {
+          // One dialog at a time: the sign-in form replaces the chat panel.
+          setChatOpen(false);
+          setAuthOpen(true);
+        }}
         sectionContext={sectionContext}
         onClearSectionContext={() => setSectionContext(null)}
       />
+
+      <AuthModal open={authOpen} onOpenChange={setAuthOpen} />
     </>
   );
 }
