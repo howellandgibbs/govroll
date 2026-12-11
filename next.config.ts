@@ -19,15 +19,11 @@ const nextConfig: NextConfig = {
   // Self-hosted on Google Cloud Run (see Dockerfile): emit a minimal server.js
   // plus only the node_modules it needs, so the image stays small.
   output: "standalone",
-  images: {
-    remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "bioguide.congress.gov",
-        pathname: "/bioguide/photo/**",
-      },
-    ],
-  },
+  // Turns off /_next/image, Next's image-resizing endpoint. It downloads and
+  // decodes images for anyone who asks, and has had several critical
+  // vulnerabilities (sharp's SVG and AVIF decoders, SSRF). Nothing here uses
+  // it: rep photos, the only next/image, are already the right size.
+  images: { unoptimized: true },
   // Vercel's domain settings used to send the apex to www; on Cloud Run both
   // hostnames reach this server, so the app does it.
   redirects: async () => [
