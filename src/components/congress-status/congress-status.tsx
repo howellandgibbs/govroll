@@ -32,7 +32,8 @@ import { CONGRESS_STATUS_QUERY_KEY, fetchCongressStatus } from "./status-query";
  *     → React Query poll here (60s while voting=false, 15s while voting=true)
  *
  * Responsive tiers:
- *   - sm (<640px)   : dot + short label
+ *   - sm (<640px)   : dot only, and nothing below 360px; with the label, the
+ *                     header is wider than a phone
  *   - md (640-1024) : dot + label + chamber hint
  *   - lg (>1024)    : dot + label + chamber hint + next-transition
  */
@@ -82,8 +83,8 @@ export function CongressStatus() {
           type is allowed only here, reversed on ink. */}
       <Popover.Trigger
         className={cn(
-          "group border-paper/20 bg-paper/5 hover:border-paper/40 hover:bg-paper/10 focus-visible:ring-gold inline-flex h-8 items-center gap-1.5 border px-2.5 text-xs tracking-wide uppercase transition-colors focus-visible:ring-2 focus-visible:outline-none",
-          "min-w-[44px]",
+          "group border-paper/20 bg-paper/5 hover:border-paper/40 hover:bg-paper/10 focus-visible:ring-gold hidden h-8 items-center justify-center gap-1.5 border text-xs tracking-wide whitespace-nowrap uppercase transition-colors focus-visible:ring-2 focus-visible:outline-none min-[360px]:inline-flex",
+          "w-8 sm:w-auto sm:min-w-[44px] sm:px-2.5",
         )}
         aria-label={ariaLabelFor(resolved, query.data)}
       >
@@ -93,7 +94,7 @@ export function CongressStatus() {
           className="text-paper/80 group-hover:text-paper inline-flex items-center gap-1.5"
         >
           <StatusDot status={resolved.status} stale={resolved.stale} />
-          <span className="font-medium">{label}</span>
+          <span className="sr-only font-medium sm:not-sr-only">{label}</span>
           {chamberHint && (
             <span className="text-paper/50 hidden sm:inline">
               · {chamberHint}
