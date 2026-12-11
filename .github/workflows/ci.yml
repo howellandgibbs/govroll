@@ -200,8 +200,16 @@ jobs:
     runs-on: ubuntu-latest
     # Only fail PRs / pushes when we have credentials to actually verify.
     # Forks contributing PRs won't have access to the secret — skip there
-    # rather than red-X every external contribution.
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'push' }}
+    # rather than red-X every external contribution. Same for Dependabot:
+    # GitHub withholds Actions secrets from its PRs. Don't "fix" that by
+    # adding PROD_DATABASE_URL as a Dependabot secret; it would hand prod to
+    # package code nobody has reviewed yet. The push to main still checks,
+    # and deploy waits on it.
+    if: >-
+      github.event_name == 'push' || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'
+      )
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

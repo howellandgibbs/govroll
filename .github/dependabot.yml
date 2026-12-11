@@ -1,0 +1,46 @@
+# Automatic package updates. Dependabot opens pull requests; a person merges
+# them, and merging to main deploys the site.
+#
+# Two kinds of pull request come out of this file:
+#   - weekly-updates: one a week, on Monday, with every small (minor or patch)
+#     update.
+#   - security-fixes: opened as soon as a fix for a known vulnerability exists.
+#     GitHub does not apply the schedule, the cooldown or the major-version
+#     rule below to these. They also need "Dependabot security updates" turned
+#     on in the repository's settings.
+#
+# Dependabot stops everything, security fixes included, if one of its pull
+# requests stays open for 90 days with no activity. Merge or close them.
+#
+# Do not add `target-branch`: it stops these options applying to security
+# updates.
+
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "13:00" # UTC
+    # Wait a week before taking a new release, so a broken or hijacked one has
+    # time to be caught and pulled.
+    cooldown:
+      default-days: 7
+    # Major versions need code changes, so upgrade those by hand.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      weekly-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+      # Minor and patch only: a fix that needs a major version gets its own
+      # pull request instead of holding up the easy ones.
+      security-fixes:
+        applies-to: security-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
