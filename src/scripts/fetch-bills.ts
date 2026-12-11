@@ -314,6 +314,18 @@ async function buildListBillFromBillId(
   };
 }
 
+/** The feed's `updateDate` ("2026-12-10", sometimes with a time), or null. */
+function parseFeedDate(value: string | undefined): Date | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function laterOf(a: Date | null, b: Date | null): Date | null {
+  if (!a || !b) return a ?? b;
+  return a.getTime() >= b.getTime() ? a : b;
+}
+
 async function upsertBillFromList(
   listBill: CongressListBill,
   signal?: AbortSignal,
@@ -335,7 +347,12 @@ async function upsertBillFromList(
 
   const existing = await prisma.bill.findUnique({
     where: { billId },
-    select: { title: true, latestActionText: true, latestActionDate: true },
+    select: {
+      title: true,
+      latestActionText: true,
+      latestActionDate: true,
+      congressUpdatedAt: true,
+    },
   });
 
   if (existing) {
@@ -344,23 +361,32 @@ async function upsertBillFromList(
     // inbound and free, but every write counts against Cloud Run's 1 GB free
     // egress.
     const latestActionText = listBill.latestAction?.text ?? null;
+    // Only ever moves forward: the CLI's synthetic record carries the bill's
+    // introduction date as its updateDate.
+    const congressUpdatedAt = laterOf(
+      existing.congressUpdatedAt,
+      parseFeedDate(listBill.updateDate),
+    );
     if (
       existing.title === listBill.title &&
       existing.latestActionText === latestActionText &&
-      existing.latestActionDate?.getTime() === latestActionDate?.getTime()
+      existing.latestActionDate?.getTime() === latestActionDate?.getTime() &&
+      existing.congressUpdatedAt?.getTime() === congressUpdatedAt?.getTime()
     ) {
       return "skipped";
     }
     // UPDATE — refresh only the fields the list endpoint owns. Don't touch
     // currentStatus / sponsor / metadata; those are managed by
     // refresh-bill-metadata and stomping them every cron tick would
-    // overwrite enriched data with the leaner list response.
+    // overwrite enriched data with the leaner list response. Moving
+    // congressUpdatedAt forward is what gets them re-read.
     await prisma.bill.update({
       where: { billId },
       data: {
         title: listBill.title,
         latestActionText: listBill.latestAction?.text ?? null,
         latestActionDate,
+        congressUpdatedAt,
       },
     });
     return "updated";
@@ -405,6 +431,7 @@ async function upsertBillFromList(
         link,
         latestActionText: listBill.latestAction?.text ?? null,
         latestActionDate,
+        congressUpdatedAt: parseFeedDate(listBill.updateDate),
         congressNumber: listBill.congress,
       },
     });

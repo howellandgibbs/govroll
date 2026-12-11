@@ -3,6 +3,7 @@ import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/fetch-bills/route";
 import { server } from "../msw-server";
 import { getTestPrisma } from "../db";
+import { seedBill } from "../fixtures";
 import { invokeCron } from "../invoke";
 
 // Mirrors toCongressIso() in fetch-bills.ts: Congress.gov's documented
@@ -176,6 +177,62 @@ describe("GET /api/cron/fetch-bills", () => {
     expect(stored?.currentStatus).toBe("pass_over_senate");
     expect(stored?.sponsor).toBe("Sen. Jane Doe (D-XX)");
     expect(stored?.shortText).toBe("A CRS summary that took weeks to write.");
+    // What gets those fields re-read (lib/stale-bill-content).
+    expect(stored?.congressUpdatedAt).toEqual(new Date("2026-02-20"));
+  });
+
+  it("records a change the feed shows only by its date", async () => {
+    // Congress.gov revising a summary or posting new text changes nothing in
+    // the list response but updateDate, so an unchanged title and action used
+    // to mean the row was skipped and nobody knew there was something to read.
+    const bill = await seedBill({
+      billId: "house_bill-98-119",
+      title: "Same Title",
+      latestActionText: "Passed House.",
+      latestActionDate: new Date("2026-02-10"),
+      congressUpdatedAt: new Date("2026-02-11"),
+    });
+    const feed = (updateDate: string) => {
+      let listCalls = 0;
+      server.use(
+        http.get("https://api.congress.gov/v3/bill", () =>
+          HttpResponse.json({
+            bills:
+              listCalls++ === 0
+                ? [
+                    {
+                      congress: 119,
+                      number: "98",
+                      type: "HR",
+                      title: "Same Title",
+                      updateDate,
+                      latestAction: {
+                        actionDate: "2026-02-10",
+                        text: "Passed House.",
+                      },
+                    },
+                  ]
+                : [],
+            pagination: { count: 1 },
+          }),
+        ),
+      );
+    };
+    const changedAt = async () =>
+      (
+        await getTestPrisma().bill.findUniqueOrThrow({
+          where: { id: bill.id },
+        })
+      ).congressUpdatedAt;
+
+    feed("2026-02-20");
+    await invokeCron(GET);
+    expect(await changedAt()).toEqual(new Date("2026-02-20"));
+
+    // Never backwards.
+    feed("2026-02-15");
+    await invokeCron(GET);
+    expect(await changedAt()).toEqual(new Date("2026-02-20"));
   });
 
   it("skips the lookback rewind when the cursor is far behind (catch-up)", async () => {

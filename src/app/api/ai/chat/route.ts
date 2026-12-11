@@ -324,7 +324,7 @@ export async function POST(request: NextRequest) {
       prisma.billTextVersion.findFirst({
         where: { billId: numericBillId, fullText: { not: null } },
         orderBy: { versionDate: "desc" },
-        select: { fullText: true },
+        select: { id: true, fullText: true },
       }),
       classifyChatIntent(userMessageText),
     ]);
@@ -474,7 +474,8 @@ export async function POST(request: NextRequest) {
     let retrievalPath: "rag" | "haiku" | "passthrough" = "passthrough";
     if (allSections && shouldFilterSections(allSections)) {
       const useRag =
-        isRagPathEnabled() && (await billHasEmbeddings(prisma, numericBillId));
+        isRagPathEnabled() &&
+        (await billHasEmbeddings(prisma, numericBillId, latestVersion?.id));
 
       if (useRag) {
         try {

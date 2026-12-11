@@ -354,4 +354,36 @@ describe("GET /api/cron/ingest-health", () => {
       expect(body.healthy).toBe(true);
     });
   });
+
+  describe("bill content after a status change", () => {
+    const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000);
+    const seedPassedBill = (readAt: Date) =>
+      seedBill({
+        billId: "house_bill-185-119",
+        currentStatus: "passed_bill",
+        currentStatusDate: daysAgo(7),
+        contentReadAt: readAt,
+        // Keeps the refresh-bill-metadata stall check quiet.
+        lastMetadataRefreshAt: new Date(),
+      });
+
+    it("flags a bill that passed and hasn't been read since", async () => {
+      await seedFreshCursors();
+      await seedPassedBill(daysAgo(90));
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(false);
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("bill-content");
+      expect(body.breaches[0].detail).toContain("house_bill-185-119");
+    });
+
+    it("stays healthy once it has", async () => {
+      await seedFreshCursors();
+      await seedPassedBill(new Date());
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
+    });
+  });
 });

@@ -22,7 +22,12 @@ export async function seedBill(
     momentumTier: string;
     momentumScore: number;
     sponsor: string;
+    sponsorBioguideId: string;
+    displayTitle: string;
+    shortText: string;
     fullText: string;
+    congressUpdatedAt: Date;
+    contentReadAt: Date;
     lastMetadataRefreshAt: Date;
     lastActionRefreshAt: Date;
     textFetchAttemptedAt: Date;

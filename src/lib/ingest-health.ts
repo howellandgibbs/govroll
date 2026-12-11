@@ -40,7 +40,10 @@
  *      whose chamber passed it in a recorded vote still shows an earlier
  *      status hours later. That's the outcome the whole pipeline exists for,
  *      checked directly instead of inferred from cursors (the H.R. 185 miss on
- *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours).
+ *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours). Or a
+ *      bill that has moved still shows the title, summary and text we read
+ *      before it did, which after a rewrite can be another bill's (H.R. 185
+ *      again, ten days later).
  *
  * This module is pure so it can be unit-tested without a DB; the route gathers
  * the signals and does the alerting.
@@ -499,6 +502,69 @@ export function evaluateBillStatusLag(
     {
       pipeline: "bill-status",
       detail: `${n} bill${n === 1 ? "" : "s"} still show${n === 1 ? "s" : ""} an earlier status more than ${STATUS_LAG_HOURS}h after a passing vote: ${named.join(", ")} — backfill-bill-actions isn't reaching ${n === 1 ? "it" : "them"}, Congress.gov hasn't listed the action yet, or reconcileStatus can't read it`,
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// The outcome: bill content after a status change.
+// ---------------------------------------------------------------------------
+
+/** Hours after a bill's status changes that its title, summary and text may
+ *  still be the ones we read before. Statuses are dated by day, can take a day
+ *  to reach us, and backfill-bill-text then runs every 2h. */
+export const CONTENT_LAG_HOURS = 72;
+
+/** Status changes older than this aren't checked; same reason as
+ *  STATUS_LAG_LOOKBACK_DAYS. */
+export const CONTENT_LAG_LOOKBACK_DAYS = 14;
+
+/** A bill past introduction, with when its status last changed and when we
+ *  last read it. */
+export interface BillContentSignal {
+  billId: string;
+  currentStatus: string;
+  currentStatusDate: Date;
+  /** Last time its title, summary and text were all read without an error. */
+  contentReadAt: Date | null;
+}
+
+/**
+ * One breach listing the bills whose status changed more than CONTENT_LAG_HOURS
+ * ago (within the lookback) and which we haven't read since. Congress may have
+ * rewritten the bill in between, so the page may describe a different one.
+ */
+export function evaluateBillContentLag(
+  now: Date,
+  bills: readonly BillContentSignal[],
+): HealthBreach[] {
+  const oldest = now.getTime() - CONTENT_LAG_LOOKBACK_DAYS * MS_PER_DAY;
+  const dueBy = now.getTime() - CONTENT_LAG_HOURS * MS_PER_HOUR;
+  const stale = bills
+    .filter((b) => {
+      const changedAt = b.currentStatusDate.getTime();
+      if (changedAt < oldest || changedAt > dueBy) return false;
+      return b.contentReadAt === null || b.contentReadAt.getTime() < changedAt;
+    })
+    .sort(
+      (a, b) => a.currentStatusDate.getTime() - b.currentStatusDate.getTime(),
+    );
+  if (stale.length === 0) return [];
+
+  const day = (d: Date) => d.toISOString().slice(0, 10);
+  const named = stale
+    .slice(0, MAX_LISTED)
+    .map(
+      (b) =>
+        `${b.billId} ("${b.currentStatus}" since ${day(b.currentStatusDate)}, last read ${b.contentReadAt ? day(b.contentReadAt) : "never"})`,
+    );
+  if (stale.length > MAX_LISTED)
+    named.push(`+${stale.length - MAX_LISTED} more`);
+  const one = stale.length === 1;
+  return [
+    {
+      pipeline: "bill-content",
+      detail: `${stale.length} bill${one ? "" : "s"} may still show the title, summary or text from before ${one ? "its" : "their"} status changed over ${CONTENT_LAG_HOURS}h ago: ${named.join(", ")} — backfill-bill-text isn't reaching ${one ? "it" : "them"}, or Congress.gov keeps failing for ${one ? "it" : "them"}`,
     },
   ];
 }

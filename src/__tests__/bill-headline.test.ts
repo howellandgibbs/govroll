@@ -120,6 +120,58 @@ describe("pickBillHeadline", () => {
     expect(out.officialTitle).toBeNull();
   });
 
+  // Both hold Congress.gov's display title, but the feed refreshes `title`
+  // every few hours. After Congress rewrote these two bills whole, the old
+  // displayTitle still headed the page.
+  it.each([
+    ["Epstein Files Transparency Act II", "Responsible Legislating Act"],
+    [
+      "Further Continuing Appropriations, Legislative Branch, Military Construction and Veterans Affairs, and Extensions Act, 2027",
+      "Charlotte Woodward Organ Transplant Discrimination Prevention Act",
+    ],
+    ["TAS Act", "Tax Court Improvement Act"],
+  ])("shows a rewritten bill's new name (%s)", (title, displayTitle) => {
+    const out = pickBillHeadline(input({ title, displayTitle }));
+    expect(out.headline).toBe(title);
+  });
+
+  it("keeps a long act name ahead of the summary", () => {
+    const out = pickBillHeadline(
+      input({
+        title:
+          "Commerce, Justice, Science; Energy and Water Development; and Interior and Environment Appropriations Act, 2026",
+        shortText: "This bill provides FY2026 appropriations.",
+      }),
+    );
+    expect(out.headline).toMatch(/^Commerce, Justice, Science/);
+    expect(out.secondary).toBe("This bill provides FY2026 appropriations.");
+  });
+
+  it("still prefers the summary to a long title that only cites an act", () => {
+    const out = pickBillHeadline(
+      input({
+        title:
+          "Disapproving the action of the District of Columbia Council in approving the Insurance Regulation Amendment Act of 2024.",
+        shortText:
+          "This joint resolution nullifies a District of Columbia act.",
+      }),
+    );
+    expect(out.headline).toBe("Nullifies a District of Columbia act.");
+  });
+
+  it.each([
+    "A bill to amend section 6903 of title 31, United States Code.",
+    "To amend section 6903 of title 31, United States Code.",
+    "An act to amend section 6903 of title 31, United States Code.",
+    "A joint resolution to amend section 6903 of title 31.",
+    "(pending refresh)",
+  ])("uses displayTitle when the title isn't a name (%s)", (title) => {
+    const out = pickBillHeadline(
+      input({ title, displayTitle: "Small County PILT Parity Act" }),
+    );
+    expect(out.headline).toBe("Small County PILT Parity Act");
+  });
+
   it("ignores displayTitle when it equals title", () => {
     const out = pickBillHeadline(
       input({

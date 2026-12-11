@@ -66,16 +66,24 @@ export function isRagPathEnabled(): boolean {
  *  many small non-atomic transactions), so this stays false throughout
  *  the minutes-long (re-)embed of a bill. Without the marker check, a
  *  single inserted chunk would flip this true and the chat path would run
- *  RAG over a half-written index. A PK lookup on Bill — single-row read. */
+ *  RAG over a half-written index. A PK lookup on Bill — single-row read.
+ *
+ *  The marker must also name the bill's latest text version. Embedding is a
+ *  manual job, so after Congress amends a bill its embeddings are of the old
+ *  text, and answers from them would describe a bill that no longer exists. */
 export async function billHasEmbeddings(
   prisma: PrismaClient,
   billId: number,
+  latestVersionId: number | undefined,
 ): Promise<boolean> {
   const bill = await prisma.bill.findUnique({
     where: { id: billId },
     select: { embeddingsTextVersionId: true },
   });
-  return bill?.embeddingsTextVersionId != null;
+  return (
+    bill?.embeddingsTextVersionId != null &&
+    bill.embeddingsTextVersionId === latestVersionId
+  );
 }
 
 export interface RagRetrievalResult {

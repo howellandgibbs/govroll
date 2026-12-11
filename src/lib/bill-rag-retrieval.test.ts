@@ -73,13 +73,23 @@ describe("isRagPathEnabled", () => {
 });
 
 describe("billHasEmbeddings", () => {
-  it("returns true when the bill's completed-embeddings marker is set", async () => {
+  it("returns true when the completed-embeddings marker names the latest version", async () => {
     const fakePrisma = {
       bill: {
         findUnique: vi.fn().mockResolvedValue({ embeddingsTextVersionId: 991 }),
       },
     } as unknown as Parameters<typeof billHasEmbeddings>[0];
-    expect(await billHasEmbeddings(fakePrisma, 18630)).toBe(true);
+    expect(await billHasEmbeddings(fakePrisma, 18630, 991)).toBe(true);
+  });
+
+  it("returns false when the embeddings are of a version Congress has since replaced", async () => {
+    const fakePrisma = {
+      bill: {
+        findUnique: vi.fn().mockResolvedValue({ embeddingsTextVersionId: 991 }),
+      },
+    } as unknown as Parameters<typeof billHasEmbeddings>[0];
+    expect(await billHasEmbeddings(fakePrisma, 18630, 992)).toBe(false);
+    expect(await billHasEmbeddings(fakePrisma, 18630, undefined)).toBe(false);
   });
 
   it("returns false when the completion marker is null (never embedded or mid-rewrite)", async () => {
@@ -95,14 +105,14 @@ describe("billHasEmbeddings", () => {
           .mockResolvedValue({ embeddingsTextVersionId: null }),
       },
     } as unknown as Parameters<typeof billHasEmbeddings>[0];
-    expect(await billHasEmbeddings(fakePrisma, 18630)).toBe(false);
+    expect(await billHasEmbeddings(fakePrisma, 18630, 991)).toBe(false);
   });
 
   it("returns false when the bill row is missing", async () => {
     const fakePrisma = {
       bill: { findUnique: vi.fn().mockResolvedValue(null) },
     } as unknown as Parameters<typeof billHasEmbeddings>[0];
-    expect(await billHasEmbeddings(fakePrisma, 18630)).toBe(false);
+    expect(await billHasEmbeddings(fakePrisma, 18630, 991)).toBe(false);
   });
 });
 
