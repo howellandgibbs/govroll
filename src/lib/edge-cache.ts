@@ -34,7 +34,9 @@ import { HAS_ADDRESS_COOKIE } from "./address-cookie";
  * query, and Cloudflare ignores `Vary`. Marking only plain document requests
  * public keeps a flight payload from ever being cached under a page's URL,
  * and keeps HTML from being cached under an `_rsc` URL that a navigation
- * would fetch.
+ * would fetch. Leaving the public header off isn't enough for prerendered
+ * pages, where Next's default is a one-year `s-maxage` for either payload, so
+ * MISMATCHED_REQUEST_RULES marks those requests no-store outright.
  */
 
 type HeaderRule = Awaited<
@@ -118,6 +120,30 @@ export const NOT_A_DOCUMENT_REQUEST: RouteCondition[] = [
   { type: "header", key: "next-action" },
 ];
 
+/**
+ * Requests whose response doesn't match what Cloudflare would file it under:
+ * a flight payload at a page's own URL (`rsc` without `_rsc`) or HTML at a
+ * flight payload's URL (`_rsc` without `rsc`). Never shared, on any path.
+ *
+ * A request with both is left to Next: its URL is the payload's own, and Next
+ * redirects when `_rsc` doesn't match the request's headers.
+ */
+export const MISMATCHED_REQUEST_RULES: HeaderRule[] = [
+  {
+    has: [{ type: "header" as const, key: "rsc" }],
+    missing: [{ type: "query" as const, key: "_rsc" }],
+  },
+  {
+    has: [{ type: "query" as const, key: "_rsc" }],
+    missing: [{ type: "header" as const, key: "rsc" }],
+  },
+  { has: [{ type: "header" as const, key: "next-action" }] },
+].map((conditions) => ({
+  source: "/:path*",
+  ...conditions,
+  headers: [{ key: "Cache-Control", value: NO_STORE_CACHE_CONTROL }],
+}));
+
 /** Prerendered pages with no data: their HTML changes only on deploy. */
 export const STATIC_CONTENT_PATHS = [
   "/about",
@@ -171,4 +197,6 @@ export const EDGE_CACHE_HEADER_RULES: HeaderRule[] = [
     source,
     headers: [{ key: "Cache-Control", value: NO_STORE_CACHE_CONTROL }],
   })),
+  // Last, so they win over every rule above.
+  ...MISMATCHED_REQUEST_RULES,
 ];

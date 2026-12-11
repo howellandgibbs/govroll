@@ -112,29 +112,43 @@ describe("edge cache headers", () => {
     ).toEqual({});
   });
 
+  const RSC_PATHS = [
+    "/",
+    "/bills",
+    DETAIL,
+    READER,
+    "/representatives/x",
+    "/about",
+    "/made-possible-by",
+  ];
+
   it.each([
-    [
-      "navigation",
-      { RSC: "1", "Next-Router-State-Tree": "%5B%5D" },
-      "?_rsc=1a2b3",
-    ],
-    ["prefetch", { RSC: "1", "Next-Router-Prefetch": "1" }, "?_rsc=9z8y7"],
+    ["navigation", { RSC: "1", "Next-Router-State-Tree": "%5B%5D" }],
+    ["prefetch", { RSC: "1", "Next-Router-Prefetch": "1" }],
+  ])("leaves a client-side %s to Next", async (_label, headers) => {
+    const rules = await configRules();
+    for (const path of RSC_PATHS) {
+      expect(cacheHeadersFor(rules, `${path}?_rsc=1a2b3`, headers)).toEqual({});
+    }
+  });
+
+  // Next gives a prerendered page's HTML and flight payload a year-long
+  // s-maxage, so "no header from us" would still let Cloudflare keep one under
+  // the other's URL. These have to say no-store.
+  it.each([
     ["RSC header without _rsc", { RSC: "1" }, ""],
+    ["RSC header with an empty _rsc", { RSC: "1" }, "?_rsc"],
+    ["RSC header with another query", { RSC: "1" }, "?utm_source=linkedin"],
     ["_rsc query without RSC header", {}, "?_rsc=1a2b3"],
     ["server action", { "Next-Action": "abc123" }, ""],
   ])(
-    "never marks an RSC or action request public (%s)",
+    "forbids caching a mismatched request (%s)",
     async (_label, headers, search) => {
       const rules = await configRules();
-      for (const path of [
-        "/",
-        "/bills",
-        DETAIL,
-        READER,
-        "/representatives/x",
-        "/about",
-      ]) {
-        expect(cacheHeadersFor(rules, `${path}${search}`, headers)).toEqual({});
+      for (const path of RSC_PATHS) {
+        expect(cacheHeadersFor(rules, `${path}${search}`, headers)).toEqual({
+          "cache-control": NO_STORE_CACHE_CONTROL,
+        });
       }
     },
   );
