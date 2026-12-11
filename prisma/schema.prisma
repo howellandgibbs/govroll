@@ -86,6 +86,14 @@ model Bill {
   // first, then oldest-refresh, with newly-active bills resurfacing
   // when their `currentStatusDate` advances elsewhere in the pipeline.
   lastActionRefreshAt   DateTime?
+  // When Congress.gov last changed this bill's record: the bill feed's
+  // `updateDate`, a UTC day with no time. Written by fetch-bills.
+  congressUpdatedAt     DateTime?
+  // When we last read this bill's title, summary and text from Congress.gov,
+  // all three without an error. A bill past introduction that has changed
+  // since is stale, and backfill-bill-text re-reads it
+  // (src/lib/stale-bill-content.ts).
+  contentReadAt         DateTime?
   // Title variants fetched from Congress.gov /titles endpoint. We search
   // on all of these via the weighted searchVector generated column —
   // users type popular names ("CHIPS Act"), not official titles. Each

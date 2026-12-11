@@ -4,6 +4,7 @@ import {
   downloadTextFormats,
   parseXmlIntoSections,
   fetchOfficialBillTitle,
+  billMetadataColumns,
   fetchBillMetadata,
   isQuotaError,
 } from "../lib/congress-api";
@@ -96,13 +97,25 @@ export async function fetchBillTextFunction(
       // parse failure, network error, or just "no text available yet" all
       // count as attempts. Without this, the backfill cursor re-picks the
       // same stuck bills forever and new-bill ingestion starves.
+      //
+      // `contentRead` turns true once Congress.gov has answered for the title,
+      // the summary and the text. A bill that has changed is retried until it
+      // does (lib/stale-bill-content).
       let attemptRecorded = false;
+      let contentRead = false;
+      const attemptStamps = () => {
+        const now = new Date();
+        return {
+          textFetchAttemptedAt: now,
+          ...(contentRead ? { contentReadAt: now } : {}),
+        };
+      };
       const recordAttempt = async () => {
         if (attemptRecorded) return;
         attemptRecorded = true;
         await prisma.bill.update({
           where: { id: bill.id },
-          data: { textFetchAttemptedAt: new Date() },
+          data: attemptStamps(),
         });
       };
 
@@ -130,6 +143,12 @@ export async function fetchBillTextFunction(
             fetchBillTextFromGovInfo(congress, apiBillType, billNumber),
           ]);
 
+        contentRead =
+          allVersions !== null &&
+          metadata !== null &&
+          metadata.displayTitle !== undefined &&
+          metadata.shortText !== undefined;
+
         const updates: Record<string, unknown> = {};
         if (
           officialTitle &&
@@ -141,26 +160,13 @@ export async function fetchBillTextFunction(
           );
           updates.title = officialTitle;
         }
-        if (metadata) {
-          updates.sponsor = metadata.sponsor;
-          updates.cosponsorCount = metadata.cosponsorCount;
-          updates.cosponsorPartySplit = metadata.cosponsorPartySplit;
-          updates.policyArea = metadata.policyArea;
-          updates.latestActionText = metadata.latestActionText;
-          updates.latestActionDate = metadata.latestActionDate
-            ? new Date(metadata.latestActionDate)
-            : null;
-          updates.shortText = metadata.shortText;
-          updates.popularTitle = metadata.popularTitle;
-          updates.displayTitle = metadata.displayTitle;
-          updates.shortTitle = metadata.shortTitle;
-        }
+        if (metadata) Object.assign(updates, billMetadataColumns(metadata));
         if (Object.keys(updates).length > 0) {
           await prisma.bill.update({ where: { id: bill.id }, data: updates });
           if (updates.title) bill.title = updates.title as string;
         }
 
-        if (allVersions.length === 0) {
+        if (allVersions === null || allVersions.length === 0) {
           // Congress.gov /text returned empty — fall through to the GovInfo
           // result we fetched speculatively above. The congress.gov API's
           // /text endpoint is inconsistent — many published bills return
@@ -171,6 +177,22 @@ export async function fetchBillTextFunction(
             console.warn(
               `No text versions found for ${bill.billId} on Congress.gov or GovInfo.`,
             );
+            await recordAttempt();
+            continue;
+          }
+
+          // GovInfo's copy carries no date, so it's saved under today's, which
+          // makes it the bill's latest text. That's wrong for a version we
+          // already have, and may be for any when Congress.gov (which lists
+          // them all) just failed to answer for a bill whose text we hold.
+          const stored = await prisma.billTextVersion.findMany({
+            where: { billId: bill.id, fullText: { not: null } },
+            select: { versionCode: true },
+          });
+          if (
+            stored.some((v) => v.versionCode === gi.versionCode) ||
+            (allVersions === null && stored.length > 0)
+          ) {
             await recordAttempt();
             continue;
           }
@@ -227,7 +249,7 @@ export async function fetchBillTextFunction(
           });
           await prisma.bill.update({
             where: { id: bill.id },
-            data: { fullText, textFetchAttemptedAt: new Date() },
+            data: { fullText, ...attemptStamps() },
           });
           attemptRecorded = true;
           console.log(
@@ -256,6 +278,18 @@ export async function fetchBillTextFunction(
           if (existing?.fullText) {
             // Already have this version with text — skip download, but track for latestFullText
             latestFullText = existing.fullText;
+            // A copy from GovInfo was dated the day we fetched it. Left that
+            // way, the introduced text can outrank a version passed since.
+            const versionDate = version.date ? new Date(version.date) : null;
+            if (
+              versionDate &&
+              versionDate.getTime() !== existing.versionDate.getTime()
+            ) {
+              await prisma.billTextVersion.update({
+                where: { id: existing.id },
+                data: { versionDate, versionType: version.type },
+              });
+            }
             continue;
           }
 
@@ -286,6 +320,8 @@ export async function fetchBillTextFunction(
           });
 
           if (fullText) latestFullText = fullText;
+          else if (version.formats.some((f) => f.type === "Formatted XML"))
+            contentRead = false; // there's a text, and we didn't get it
           newVersionsCount++;
 
           console.log(
@@ -301,8 +337,12 @@ export async function fetchBillTextFunction(
         await prisma.bill.update({
           where: { id: bill.id },
           data: {
-            ...(latestFullText ? { fullText: latestFullText } : {}),
-            textFetchAttemptedAt: new Date(),
+            // Skip an unchanged text: changed bills are re-read for a few days,
+            // and every write counts against Cloud Run's free egress.
+            ...(latestFullText && latestFullText !== bill.fullText
+              ? { fullText: latestFullText }
+              : {}),
+            ...attemptStamps(),
           },
         });
         attemptRecorded = true;

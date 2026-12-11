@@ -145,13 +145,14 @@ interface TextVersion {
 
 /**
  * Fetch ALL text versions of a bill from congress.gov.
- * Returns versions sorted oldest-first.
+ * Returns versions sorted oldest-first, or null when Congress.gov couldn't be
+ * read (an empty array means it answered that there are none).
  */
 export async function fetchAllTextVersions(
   congress: number,
   apiBillType: string,
   billNumber: number,
-): Promise<TextVersionMeta[]> {
+): Promise<TextVersionMeta[] | null> {
   try {
     const response = await withRetry(() =>
       congressApiClient.get(
@@ -177,7 +178,7 @@ export async function fetchAllTextVersions(
       "Failed to fetch all text versions:",
       error instanceof Error ? error.message : error,
     );
-    return [];
+    return null;
   }
 }
 
@@ -403,18 +404,22 @@ export interface BillMetadata {
    * can surface "Sponsored this bill". */
   sponsorBioguideId: string | null;
   cosponsorCount: number | null;
-  cosponsorPartySplit: string | null; // "5 D, 3 R"
+  cosponsorPartySplit?: string | null; // "5 D, 3 R"; undefined: see below
   policyArea: string | null;
   latestActionDate: string | null;
   latestActionText: string | null;
-  /** Plain-text CRS summary, most recent version. Null if none published. */
-  shortText: string | null;
-  /** Colloquial name — "CHIPS Act", "Inflation Reduction Act". Null if none. */
-  popularTitle: string | null;
+  // The next four come from their own Congress.gov calls, which can fail on
+  // their own. Null means Congress.gov has none; undefined means we couldn't
+  // read it this time, so a caller writing to the database must leave the
+  // stored value alone (Prisma skips undefined).
+  /** Plain-text CRS summary, most recent version. */
+  shortText?: string | null;
+  /** Colloquial name — "CHIPS Act", "Inflation Reduction Act". */
+  popularTitle?: string | null;
   /** Title Congress.gov's UI displays. Often same as official, sometimes shorter. */
-  displayTitle: string | null;
+  displayTitle?: string | null;
   /** Short title — prefers enacted form over introduced. */
-  shortTitle: string | null;
+  shortTitle?: string | null;
   /** Short bill-type code, e.g. "HR", "S", "HJRES". */
   billType?: string | null;
   /** Originating chamber, e.g. "House" or "Senate". */
@@ -608,17 +613,34 @@ function stripHtml(html: string): string {
     .trim();
 }
 
+// The notes CRS adds when it summarizes draft text ahead of a vote: whole
+// paragraphs in italics saying which text each analysis covers.
+const ANALYSIS_NOTE =
+  /<p>\s*<em>(?:(?!<\/p>)[\s\S])*?\banalys[ei]s\b(?:(?!<\/p>)[\s\S])*?<\/em>\s*<\/p>/gi;
+
+/**
+ * The current analysis in a CRS summary, without CRS's notes about it. When a
+ * vote nears on a rewritten bill, CRS puts an analysis of the new text above
+ * the original one in the same summary. Showing both would describe the bill
+ * Congress threw out, and the note would become the bill's headline.
+ */
+function currentAnalysis(html: string): string {
+  const analyses = html.split(ANALYSIS_NOTE);
+  return analyses.find((part) => stripHtml(part) !== "") ?? html;
+}
+
 /**
  * Fetch the most recent CRS summary for a bill from Congress.gov.
  * Summaries are non-partisan plain-language abstracts written by the
  * Congressional Research Service. Returns null if none published yet
- * (CRS coverage is incomplete — newly introduced bills often lack summaries).
+ * (CRS coverage is incomplete — newly introduced bills often lack summaries),
+ * and undefined if the call failed, so a hiccup can't erase a stored summary.
  */
 async function fetchBillSummary(
   congress: number,
   apiBillType: string,
   billNumber: number,
-): Promise<string | null> {
+): Promise<string | null | undefined> {
   try {
     const res = await withRetry(() =>
       congressApiClient.get(
@@ -641,11 +663,11 @@ async function fetchBillSummary(
     const latest = sorted[0];
     if (!latest.text) return null;
 
-    const plain = stripHtml(latest.text);
+    const plain = stripHtml(currentAnalysis(latest.text));
     return plain || null;
   } catch (error: unknown) {
     if (isQuotaError(error)) throw error;
-    return null;
+    return undefined;
   }
 }
 
@@ -778,6 +800,30 @@ export async function fetchBillSponsorBioguideId(
     : null;
 }
 
+/**
+ * The Bill columns a metadata read fills in. Fields Congress.gov couldn't serve
+ * this time are undefined, which Prisma leaves alone. Stamps
+ * lastMetadataRefreshAt always: refresh-bill-metadata's queue rotates on it.
+ */
+export function billMetadataColumns(meta: BillMetadata) {
+  return {
+    sponsor: meta.sponsor,
+    sponsorBioguideId: meta.sponsorBioguideId,
+    cosponsorCount: meta.cosponsorCount,
+    cosponsorPartySplit: meta.cosponsorPartySplit,
+    policyArea: meta.policyArea,
+    latestActionText: meta.latestActionText,
+    latestActionDate: meta.latestActionDate
+      ? new Date(meta.latestActionDate)
+      : null,
+    shortText: meta.shortText,
+    popularTitle: meta.popularTitle,
+    displayTitle: meta.displayTitle,
+    shortTitle: meta.shortTitle,
+    lastMetadataRefreshAt: new Date(),
+  };
+}
+
 export async function fetchBillMetadata(
   congress: number,
   apiBillType: string,
@@ -830,14 +876,14 @@ export async function fetchBillMetadata(
       sponsorBioguideId,
       cosponsorCount:
         bill.cosponsors?.count ?? safeCosponsorList.length ?? null,
-      cosponsorPartySplit: partySplit,
+      cosponsorPartySplit: cosponsorList === null ? undefined : partySplit,
       policyArea: bill.policyArea?.name ?? null,
       latestActionDate: bill.latestAction?.actionDate ?? null,
       latestActionText: bill.latestAction?.text ?? null,
       shortText: summary,
-      popularTitle: titles?.popularTitle ?? null,
-      displayTitle: titles?.displayTitle ?? null,
-      shortTitle: titles?.shortTitle ?? null,
+      popularTitle: titles?.popularTitle,
+      displayTitle: titles?.displayTitle,
+      shortTitle: titles?.shortTitle,
     };
   } catch (error: unknown) {
     if (isQuotaError(error)) throw error;

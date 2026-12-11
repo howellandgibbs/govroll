@@ -11,6 +11,8 @@ import {
   evaluateCronJobs,
   evaluateCronBudget,
   evaluateBillStatusLag,
+  evaluateBillContentLag,
+  CONTENT_LAG_LOOKBACK_DAYS,
   CURSOR_STALE_HOURS,
   BACKFILL_STALE_HOURS,
   SENATE_VOTE_LOOKBACK_DAYS,
@@ -43,7 +45,8 @@ const MS_PER_DAY = 86_400_000;
  * It also checks the scheduler (the 5-minute /api/cron/tick and each job's
  * CronJob row, plus the fleet's month-to-date Cloud Run time) and the outcome
  * the pipeline exists for: a bill whose chamber passed it in a recorded vote
- * still showing an earlier status hours later.
+ * still showing an earlier status hours later, or a bill that moved still
+ * showing the title, summary and text we read before it did.
  *
  * Emits at most one alert per run while a breach persists (reportError dedupes
  * within 5 min and rate-limits to 10/hr), so a genuine multi-hour outage nags
@@ -85,6 +88,7 @@ export async function GET(request: Request) {
       senateRollCalls,
       cronRows,
       passageVotes,
+      movedBills,
     ] = await Promise.all([
       prisma.ingestCursor.findMany({ select: { key: true, updatedAt: true } }),
       prisma.bill.aggregate({ _max: { lastMetadataRefreshAt: true } }),
@@ -163,6 +167,23 @@ export async function GET(request: Request) {
           AND rv."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
         GROUP BY b.id, rv.chamber, rv."rollCallNumber", rv.category
       `,
+      // Bills whose status changed recently, with when we last read them.
+      prisma.bill.findMany({
+        where: {
+          currentStatus: { not: "introduced" },
+          currentStatusDate: {
+            gte: new Date(
+              now.getTime() - CONTENT_LAG_LOOKBACK_DAYS * MS_PER_DAY,
+            ),
+          },
+        },
+        select: {
+          billId: true,
+          currentStatus: true,
+          currentStatusDate: true,
+          contentReadAt: true,
+        },
+      }),
     ]);
 
     const updatedByKey = new Map(cursorRows.map((r) => [r.key, r.updatedAt]));
@@ -230,6 +251,7 @@ export async function GET(request: Request) {
         tick?.periodBusySeconds ?? 0,
       ),
       ...evaluateBillStatusLag(now, votes),
+      ...evaluateBillContentLag(now, movedBills),
     ];
 
     if (breaches.length > 0) {

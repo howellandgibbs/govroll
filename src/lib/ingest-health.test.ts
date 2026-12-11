@@ -4,6 +4,7 @@ import {
   BACKFILL_STALE_HOURS,
   CRON_BUSY_BUDGET_SECONDS,
   CURSOR_STALE_HOURS,
+  evaluateBillContentLag,
   evaluateBillStatusLag,
   evaluateCronBudget,
   evaluateCronJobs,
@@ -13,6 +14,7 @@ import {
   jobStaleLimitHours,
   rollCallPassed,
   senateRollCallNumber,
+  type BillContentSignal,
   type CronJobSignal,
   type PassageVoteSignal,
 } from "./ingest-health";
@@ -573,5 +575,65 @@ describe("evaluateBillStatusLag", () => {
     expect(breaches[0].detail).toMatch(/^1 bill still shows/);
     expect(breaches[0].detail).toContain("roll 333");
     expect(breaches[0].detail).not.toContain("roll 300");
+  });
+});
+
+describe("evaluateBillContentLag", () => {
+  const DAY = 24;
+  // H.R. 185 as it stood in Dec 2026: rewritten, through both chambers, and
+  // last read three months before.
+  const bill = (overrides: Partial<BillContentSignal>): BillContentSignal => ({
+    billId: "house_bill-185-119",
+    currentStatus: "passed_bill",
+    currentStatusDate: hoursAgo(7 * DAY),
+    contentReadAt: hoursAgo(90 * DAY),
+    ...overrides,
+  });
+
+  it("flags a bill that hasn't been read since its status changed", () => {
+    const breaches = evaluateBillContentLag(NOW, [bill({})]);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("bill-content");
+    expect(breaches[0].detail).toContain(
+      'house_bill-185-119 ("passed_bill" since 2026-06-09, last read 2026-03-18)',
+    );
+  });
+
+  it("flags a bill that has never been read", () => {
+    const [breach] = evaluateBillContentLag(NOW, [
+      bill({ contentReadAt: null }),
+    ]);
+    expect(breach.detail).toContain("last read never");
+  });
+
+  it("is quiet once it's been read", () => {
+    expect(
+      evaluateBillContentLag(NOW, [bill({ contentReadAt: hoursAgo(6 * DAY) })]),
+    ).toEqual([]);
+  });
+
+  it("gives the job three days, and stops asking after two weeks", () => {
+    const at = (h: number) =>
+      evaluateBillContentLag(NOW, [bill({ currentStatusDate: hoursAgo(h) })]);
+    expect(at(71)).toEqual([]);
+    expect(at(73)).toHaveLength(1);
+    expect(at(13 * DAY)).toHaveLength(1);
+    expect(at(15 * DAY)).toEqual([]);
+  });
+
+  it("names the oldest few and counts the rest", () => {
+    const breaches = evaluateBillContentLag(
+      NOW,
+      Array.from({ length: 7 }, (_, i) =>
+        bill({
+          billId: `house_bill-${i}-119`,
+          currentStatusDate: hoursAgo((4 + i) * DAY),
+        }),
+      ),
+    );
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].detail).toMatch(/^7 bills .*: house_bill-6-119 /);
+    expect(breaches[0].detail).toContain("+2 more");
+    expect(breaches[0].detail).not.toContain("house_bill-1-119");
   });
 });

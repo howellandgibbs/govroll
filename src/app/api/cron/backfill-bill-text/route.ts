@@ -8,6 +8,7 @@ import { reportError } from "@/lib/error-reporting";
 import { runWithConcurrency } from "@/lib/concurrency";
 import { getCurrentCongress } from "@/lib/momentum";
 import { ENDED_CONGRESS_TEXT_RETRY_DAYS } from "@/lib/on-demand-bill-text";
+import { CHANGED_BILL_SHARE, findChangedBills } from "@/lib/stale-bill-content";
 
 /**
  * GET /api/cron/backfill-bill-text
@@ -19,13 +20,18 @@ import { ENDED_CONGRESS_TEXT_RETRY_DAYS } from "@/lib/on-demand-bill-text";
  * is what stops permanently-unavailable bills (H.R. 6833, etc.) from
  * blocking the queue head forever.
  *
+ * Bills Congress has changed since we last read them take up to
+ * CHANGED_BILL_SHARE of the batch (see lib/stale-bill-content). Reading a
+ * bill's text reads its titles and summary too, so a passed or rewritten bill
+ * doesn't keep the name and text it was introduced with.
+ *
  * Protected by CRON_SECRET. Each call processes up to `limit` bills
  * selected from all bills missing text, regardless of momentum tier — a
  * just-voted-down bill can be the day's highest-interest story. Calls
  * are idempotent and self-resuming — keep calling until `remaining: 0`.
  *
- * Fetches run with bounded concurrency (3-way) inside a 55s budget so
- * we can ingest ~18 bills per invocation instead of 6, which keeps up
+ * Fetches run with bounded concurrency (3-way) inside a 45s budget so
+ * we can ingest ~24 bills per invocation instead of 6, which keeps up
  * with the ~60-120 bills/day of new legislation.
  *
  * Bills from an ended Congress ride a slow lane: after their first attempt
@@ -35,9 +41,11 @@ import { ENDED_CONGRESS_TEXT_RETRY_DAYS } from "@/lib/on-demand-bill-text";
  * queue was most of this cron's work for nothing.
  */
 
-// Hobby plan cap is 60s. We budget 55s and bail early if approaching.
 export const maxDuration = 60;
-const TIMEOUT_MS = 55_000;
+// No bill starts after this, though ones under way still finish. Ending near
+// 60s keeps most of a run inside the hourly jobs it shares a tick with, so it
+// costs little Cloud Run time of its own.
+const TIMEOUT_MS = 45_000;
 const CONCURRENCY = 3;
 
 export async function GET(request: Request) {
@@ -51,11 +59,11 @@ export async function GET(request: Request) {
   }
 
   const url = new URL(request.url);
-  // With 3-way concurrency each "slot" takes ~8s. 18 bills = 6 groups × 8s
-  // = ~48s, safely within the 55s budget. Larger batches risk timeout.
+  // A bill with no text to find takes ~3s and one with several new versions
+  // ~15s, three at a time. What doesn't fit the deadline resumes next run.
   const limit = Math.min(
     30,
-    parseInt(url.searchParams.get("limit") ?? "18", 10),
+    parseInt(url.searchParams.get("limit") ?? "24", 10),
   );
   // Optional tier filter — default "all tiers" so DEAD bills eligible too.
   // Pass ?tiers=ACTIVE,ADVANCING,ENACTED to restrict, or leave off.
@@ -91,12 +99,25 @@ export async function GET(request: Request) {
   // before any attempted ones. This turns the stuck-at-head-of-queue
   // problem into a rotation: bills that can't be fetched drop to the
   // back for ~24h while fresh bills get tried first.
-  const batch = await prisma.bill.findMany({
-    where: eligible,
+  //
+  // Bills Congress changed since we last read them share the batch. An
+  // explicit ?tiers= asks for the missing-text backlog alone.
+  const changed = tiers
+    ? []
+    : await findChangedBills(prisma, Math.ceil(limit * CHANGED_BILL_SHARE));
+  const missing = await prisma.bill.findMany({
+    where: { ...eligible, id: { notIn: changed.map((b) => b.id) } },
     orderBy: [{ textFetchAttemptedAt: { sort: "asc", nulls: "first" } }],
     select: { billId: true },
-    take: limit,
+    take: limit - changed.length,
   });
+  // Taken in turn, so a slow run that hits the deadline shorts neither.
+  const batch = Array.from({ length: limit }, (_, i) => [
+    changed[i],
+    missing[i],
+  ])
+    .flat()
+    .filter((b) => b !== undefined);
 
   const results: Array<{
     billId: string;
@@ -175,6 +196,7 @@ export async function GET(request: Request) {
   return NextResponse.json({
     ok: true,
     processed,
+    changed: changed.length,
     errorCount: errors.length,
     errors: errors.slice(0, 5),
     remaining,

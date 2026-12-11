@@ -1,6 +1,10 @@
 import "dotenv/config";
 import { runWithConcurrency } from "../lib/concurrency";
-import { fetchBillMetadata, isQuotaError } from "../lib/congress-api";
+import {
+  billMetadataColumns,
+  fetchBillMetadata,
+  isQuotaError,
+} from "../lib/congress-api";
 import { parseBillId } from "../lib/parse-bill-id";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
 
@@ -108,27 +112,13 @@ export async function refreshBillMetadataFunction(
       }
       await prisma.bill.update({
         where: { id: bill.id },
-        data: {
-          sponsor: meta.sponsor,
-          sponsorBioguideId: meta.sponsorBioguideId,
-          cosponsorCount: meta.cosponsorCount,
-          cosponsorPartySplit: meta.cosponsorPartySplit,
-          policyArea: meta.policyArea,
-          latestActionText: meta.latestActionText,
-          latestActionDate: meta.latestActionDate
-            ? new Date(meta.latestActionDate)
-            : null,
-          shortText: meta.shortText,
-          popularTitle: meta.popularTitle,
-          displayTitle: meta.displayTitle,
-          shortTitle: meta.shortTitle,
-          // Always stamp — see the CRITICAL note on the function above. This is
-          // the cursor the NULLS-FIRST ordering rotates on, so a bill that
-          // fetched OK but still lacks a summary moves to the back of the queue
-          // instead of re-running every tick. It stays eligible (shortText is
-          // still null) and gets retried once the backlog ahead of it clears.
-          lastMetadataRefreshAt: new Date(),
-        },
+        // Always stamps lastMetadataRefreshAt — see the CRITICAL note on the
+        // function above. This is the cursor the NULLS-FIRST ordering rotates
+        // on, so a bill that fetched OK but still lacks a summary moves to the
+        // back of the queue instead of re-running every tick. It stays eligible
+        // (shortText is still null) and gets retried once the backlog ahead of
+        // it clears.
+        data: billMetadataColumns(meta),
       });
       ok++;
     } catch (e) {

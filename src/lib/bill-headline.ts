@@ -55,11 +55,35 @@ function normalizeCitation(prefix: string, number: string): string {
   return `${prefix.replace(/\s+/g, "")} ${number}`;
 }
 
+// A title that ends by naming an act ("…, and Extensions Act, 2027").
+const ACT_NAME = /\bAct(?:,? (?:of )?\d{4})?(?: [IVX]+)?\.?$/;
+
+// Official titles that describe a bill instead of naming it ("To amend…", "A
+// bill to…", "Disapproving the action of…"), and fetch-bills' "(pending
+// refresh)" placeholder.
+const DESCRIPTIVE_OPENER =
+  /^(?:to\s|\(|disapproving\s|an?\s+(?:bill|act|(?:joint\s+|concurrent\s+)?resolution)\s)/i;
+
+/** A name too long for most headlines but still the bill's name, as spending
+ *  bills' are: "Commerce, Justice, Science; … Appropriations Act, 2026". */
+function isLongActName(title: string): boolean {
+  return (
+    title.length <= HEADLINE_MAX &&
+    ACT_NAME.test(title) &&
+    !DESCRIPTIVE_OPENER.test(title)
+  );
+}
+
 function isProceduralTitle(title: string): boolean {
-  if (title.length > 100) return true;
+  if (title.length > 100 && !isLongActName(title)) return true;
   if (PROCEDURAL_PREFIXES.some((p) => p.test(title))) return true;
   if (PROCEDURAL_SUFFIX.test(title)) return true;
   return false;
+}
+
+/** Whether the title is a name ("SAFEGUARDS Act of 2026") people can scan. */
+function isNameTitle(title: string): boolean {
+  return !isProceduralTitle(title) && !DESCRIPTIVE_OPENER.test(title);
 }
 
 // Strips the standard CRS opener so the summary reads as an action
@@ -183,10 +207,18 @@ type HeadlineInput = Pick<
  * Order:
  *   1. popularTitle     — "CHIPS Act"
  *   2. shortTitle       — "ALERT Act"
- *   3. displayTitle     — Congress.gov display variant, when distinct + non-procedural
+ *   3. displayTitle     — Congress.gov display variant, when non-procedural and
+ *                         the title isn't a name itself
  *   4. summary headline — first sentence of shortText, when the official
  *                         title is procedural / over-long
- *   5. official title   — last resort
+ *   5. title            — the bill's name, or a last resort
+ *
+ * `title` beats displayTitle when it's a name because it's newer: both hold
+ * Congress.gov's display title, but fetch-bills re-reads `title` from the bill
+ * feed every 3 hours and displayTitle waits for its bill to be re-read. A
+ * difference means displayTitle is the old one (H.R. 1520 passed Congress as a
+ * spending bill while displayTitle still named the organ-transplant bill it
+ * replaced).
  *
  * When (4) fires, `officialTitle` carries the demoted long title so the
  * caller can still surface it as a small caption.
@@ -211,7 +243,8 @@ export function pickBillHeadline(bill: HeadlineInput): BillHeadline {
   if (
     bill.displayTitle &&
     bill.displayTitle !== bill.title &&
-    !isProceduralTitle(bill.displayTitle)
+    !isProceduralTitle(bill.displayTitle) &&
+    !isNameTitle(bill.title)
   ) {
     return {
       headline: bill.displayTitle,

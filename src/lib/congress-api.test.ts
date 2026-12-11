@@ -3,6 +3,7 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { AxiosError } from "axios";
 import {
+  billMetadataColumns,
   fetchAllTextVersions,
   fetchBillActions,
   fetchBillCosponsors,
@@ -44,7 +45,7 @@ describe("fetchAllTextVersions", () => {
 
     const versions = await fetchAllTextVersions(119, "hr", 1);
 
-    expect(versions.map((v) => v.date)).toEqual([
+    expect(versions?.map((v) => v.date)).toEqual([
       "2026-01-15",
       "2026-02-10",
       "2026-03-01",
@@ -62,7 +63,7 @@ describe("fetchAllTextVersions", () => {
     expect(versions).toEqual([]);
   });
 
-  it("returns empty array on server error (does not throw)", async () => {
+  it("returns null on server error, so it can't pass for having no text", async () => {
     server.use(
       http.get(
         "https://api.congress.gov/v3/bill/119/hr/1/text",
@@ -71,7 +72,7 @@ describe("fetchAllTextVersions", () => {
     );
 
     const versions = await fetchAllTextVersions(119, "hr", 1);
-    expect(versions).toEqual([]);
+    expect(versions).toBeNull();
   });
 });
 
@@ -490,6 +491,105 @@ describe("429 quota is surfaced, not laundered into empty results", () => {
       ),
     );
     await expect(fetchBillMetadata(119, "hr", 6)).rejects.toThrow();
+  });
+
+  // refresh-bill-metadata and fetch-bill-text write what this returns over the
+  // stored values, so "couldn't read it" must not look like "there isn't one".
+  it("fetchBillMetadata leaves out what it couldn't read", async () => {
+    const notFound = () => new HttpResponse(null, { status: 404 });
+    server.use(
+      http.get("https://api.congress.gov/v3/bill/119/hr/8", () =>
+        HttpResponse.json({ bill: { title: "Title" } }),
+      ),
+      http.get(
+        "https://api.congress.gov/v3/bill/119/hr/8/cosponsors",
+        notFound,
+      ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/8/summaries", notFound),
+      http.get("https://api.congress.gov/v3/bill/119/hr/8/titles", notFound),
+    );
+    const columns = billMetadataColumns(
+      (await fetchBillMetadata(119, "hr", 8))!,
+    );
+    expect(columns.shortText).toBeUndefined();
+    expect(columns.popularTitle).toBeUndefined();
+    expect(columns.displayTitle).toBeUndefined();
+    expect(columns.shortTitle).toBeUndefined();
+    expect(columns.cosponsorPartySplit).toBeUndefined();
+  });
+
+  it("fetchBillMetadata reports null for what Congress.gov doesn't have", async () => {
+    server.use(
+      http.get("https://api.congress.gov/v3/bill/119/hr/9", () =>
+        HttpResponse.json({ bill: { title: "Title" } }),
+      ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/9/cosponsors", () =>
+        HttpResponse.json({ cosponsors: [] }),
+      ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/9/summaries", () =>
+        HttpResponse.json({ summaries: [] }),
+      ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/9/titles", () =>
+        HttpResponse.json({ titles: [] }),
+      ),
+    );
+    const columns = billMetadataColumns(
+      (await fetchBillMetadata(119, "hr", 9))!,
+    );
+    expect(columns.shortText).toBeNull();
+    expect(columns.popularTitle).toBeNull();
+    expect(columns.displayTitle).toBeNull();
+    expect(columns.shortTitle).toBeNull();
+    expect(columns.cosponsorPartySplit).toBeNull();
+  });
+
+  describe("CRS summaries of a rewritten bill", () => {
+    const summaryOf = async (text: string) => {
+      server.use(
+        http.get("https://api.congress.gov/v3/bill/119/hr/185", () =>
+          HttpResponse.json({ bill: { title: "Title" } }),
+        ),
+        http.get("https://api.congress.gov/v3/bill/119/hr/185/cosponsors", () =>
+          HttpResponse.json({ cosponsors: [] }),
+        ),
+        http.get("https://api.congress.gov/v3/bill/119/hr/185/titles", () =>
+          HttpResponse.json({ titles: [] }),
+        ),
+        http.get("https://api.congress.gov/v3/bill/119/hr/185/summaries", () =>
+          HttpResponse.json({
+            summaries: [{ text, updateDate: "2026-12-01" }],
+          }),
+        ),
+      );
+      return (await fetchBillMetadata(119, "hr", 185))?.shortText;
+    };
+
+    // H.R. 185's, as CRS published it when the House took up the rewrite.
+    it("keeps the analysis of the new text and drops the old one", async () => {
+      expect(
+        await summaryOf(
+          `<p><em>Two analyses are included below. The first, updated analysis below is based on <a href="https://docs.house.gov/x.pdf">draft bill text</a> that was made available by the House of Representatives and differs from the bill text as introduced. The second analysis is based on the bill text as originally introduced.</em></p><p><strong>Epstein Files Transparency Act II</strong></p><p>This bill strengthens the disclosure requirements.</p><p>It adds <em>one more analysis</em> of records.</p><p><em>The analysis below is based on the bill text as originally introduced. Draft bill text would make this bill a vehicle for the Epstein Files Transparency Act II.&nbsp;</em></p><p><strong>Responsible Legislating Act</strong></p><p>This bill establishes programs related to retirement accounts.</p>`,
+        ),
+      ).toBe(
+        "This bill strengthens the disclosure requirements. It adds one more analysis of records.",
+      );
+    });
+
+    it("drops a note that the text is a draft", async () => {
+      expect(
+        await summaryOf(
+          `<p><em>The following analysis is based on&nbsp;<a href="https://docs.house.gov/x.pdf">draft bill text</a> that was made available by the House of Representatives.</em></p><p><strong>Extensions Act, 2027</strong></p><p>This bill provides appropriations.</p>`,
+        ),
+      ).toBe("This bill provides appropriations.");
+    });
+
+    it("leaves an ordinary summary alone", async () => {
+      const body = "This bill requires an analysis of records.";
+      expect(
+        await summaryOf(`<p><strong>An Act</strong></p><p>${body}</p>`),
+      ).toBe(body);
+      expect(await summaryOf(`<p><em>${body}</em></p>`)).toBe(body);
+    });
   });
 
   it("still returns [] for a genuine empty result (real 'no data' is not laundered into an error)", async () => {
