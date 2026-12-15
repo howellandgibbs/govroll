@@ -696,6 +696,38 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       expect(after.currentStatus).toBe("passed_bill");
     });
 
+    it.each([
+      "Motion to reconsider laid on the table Agreed to without objection.",
+      "Held at the desk.",
+    ])("takes %j as a sign an introduced bill passed", async (text) => {
+      // Older than the window in which any unread action is read, so only
+      // what it says can select it.
+      const bill = await seedBill({
+        billId: "senate_bill-380-119",
+        billType: "senate_bill",
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: text,
+        latestActionDate: utcDay(90),
+        lastActionRefreshAt: utcDay(100),
+      });
+      serve("119/s/380", [
+        action(iso(utcDay(90)), text),
+        action(
+          iso(utcDay(91)),
+          "Passed/agreed to in Senate: Passed Senate without amendment by Unanimous Consent.",
+          "Library of Congress",
+        ),
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe("pass_over_senate");
+    });
+
     it("reads a bill once, not again until a newer action arrives", async () => {
       await seedBill({
         billId: "house_bill-22-119",

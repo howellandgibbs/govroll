@@ -46,9 +46,13 @@ export const STATUS_SETTLED = Prisma.sql`(
 // reconcileStatus decides what the action log supports).
 const TERMINAL_EVIDENCE =
   "became (public|private) law|signed by (the )?president|presented to (the )?president|vetoed by (the )?president|pocket vetoed";
-// Passage: only contradicts a bill still stored as introduced/reported.
+// Passage: only contradicts a bill still stored as introduced/reported. The
+// House closes a vote with "Motion to reconsider laid on the table", so that's
+// the latest action the day a bill passes by voice vote; a failed vote can end
+// the same way, which costs one read. "Held at the desk" is the other chamber
+// receiving the bill.
 const PASSAGE_EVIDENCE =
-  "passed/agreed to in (house|senate)|^passed (the )?(house|senate)|received in the (house|senate)|resolution agreed to in (house|senate)|considered,? and agreed to|message on (house|senate) action sent";
+  "passed/agreed to in (house|senate)|^passed (the )?(house|senate)|received in the (house|senate)|resolution agreed to in (house|senate)|considered,? and agreed to|message on (house|senate) action sent|motion to reconsider laid on the table|^held at the desk";
 // The other chamber acting on a bill also means its own chamber passed
 // it: a House bill reaches the Senate calendar or a Senate committee
 // ("Read twice and referred to the Committee on Finance.") only after
