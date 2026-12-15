@@ -11,6 +11,7 @@ import {
   evaluateCronJobs,
   evaluateCronBudget,
   evaluateBillStatusLag,
+  evaluateUnreadActions,
   evaluateBillContentLag,
   CONTENT_LAG_LOOKBACK_DAYS,
   CURSOR_STALE_HOURS,
@@ -20,12 +21,19 @@ import {
   PRE_PASSAGE_STATUSES,
   PASSAGE_VOTE_CATEGORIES,
   STATUS_LAG_LOOKBACK_DAYS,
+  UNREAD_ACTION_LOOKBACK_DAYS,
   type CursorSignal,
   type BackfillSignal,
   type CongressActionSignal,
   type CronJobSignal,
   type PassageVoteSignal,
+  type UnreadActionSignal,
 } from "@/lib/ingest-health";
+import {
+  LATEST_ACTION_UNREAD,
+  STATUS_CONTRADICTED,
+  STATUS_SETTLED,
+} from "@/lib/unread-bill-actions";
 
 const MS_PER_DAY = 86_400_000;
 
@@ -45,8 +53,9 @@ const MS_PER_DAY = 86_400_000;
  * It also checks the scheduler (the 5-minute /api/cron/tick and each job's
  * CronJob row, plus the fleet's month-to-date Cloud Run time) and the outcome
  * the pipeline exists for: a bill whose chamber passed it in a recorded vote
- * still showing an earlier status hours later, or a bill that moved still
- * showing the title, summary and text we read before it did.
+ * still showing an earlier status a day later, a bill whose latest action we
+ * haven't read, or a bill that moved still showing the title, summary and text
+ * we read before it did.
  *
  * Emits at most one alert per run while a breach persists (reportError dedupes
  * within 5 min and rate-limits to 10/hr), so a genuine multi-hour outage nags
@@ -88,6 +97,7 @@ export async function GET(request: Request) {
       senateRollCalls,
       cronRows,
       passageVotes,
+      unreadActions,
       movedBills,
     ] = await Promise.all([
       prisma.ingestCursor.findMany({ select: { key: true, updatedAt: true } }),
@@ -167,6 +177,20 @@ export async function GET(request: Request) {
           AND rv."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
         GROUP BY b.id, rv.chamber, rv."rollCallNumber", rv.category
       `,
+      // Bills whose latest action we haven't read, so their status may be
+      // behind: the ones backfill-bill-actions reads first.
+      prisma.$queryRaw<UnreadActionSignal[]>`
+        SELECT b."billId", b."currentStatus", b."latestActionText",
+               b."latestActionDate", b."congressUpdatedAt",
+               b."lastActionRefreshAt"
+        FROM "Bill" b
+        WHERE b."latestActionDate" >= ${new Date(
+          now.getTime() - UNREAD_ACTION_LOOKBACK_DAYS * MS_PER_DAY,
+        )}
+          AND NOT ${STATUS_SETTLED}
+          AND (b."currentStatus" <> 'introduced' OR ${STATUS_CONTRADICTED})
+          AND ${LATEST_ACTION_UNREAD}
+      `,
       // Bills whose status changed recently, with when we last read them.
       prisma.bill.findMany({
         where: {
@@ -181,6 +205,7 @@ export async function GET(request: Request) {
           billId: true,
           currentStatus: true,
           currentStatusDate: true,
+          lastActionRefreshAt: true,
           contentReadAt: true,
         },
       }),
@@ -251,6 +276,7 @@ export async function GET(request: Request) {
         tick?.periodBusySeconds ?? 0,
       ),
       ...evaluateBillStatusLag(now, votes),
+      ...evaluateUnreadActions(now, unreadActions),
       ...evaluateBillContentLag(now, movedBills),
     ];
 

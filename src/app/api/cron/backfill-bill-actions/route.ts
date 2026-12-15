@@ -6,6 +6,12 @@ import { fetchBillActions, isQuotaError } from "@/lib/congress-api";
 import { parseBillId } from "@/lib/parse-bill-id";
 import { reconcileStatus } from "@/lib/reconcile-bill-status";
 import { reportError } from "@/lib/error-reporting";
+import { getCurrentCongress } from "@/lib/momentum";
+import {
+  LATEST_ACTION_UNREAD,
+  STATUS_CONTRADICTED,
+  STATUS_SETTLED,
+} from "@/lib/unread-bill-actions";
 import {
   PASSAGE_VOTE_CATEGORIES,
   PRE_PASSAGE_STATUSES,
@@ -30,8 +36,8 @@ import {
  * passage roll calls in our DB but `currentStatus = "reported"`.
  *
  * Current behavior: pick bills that have never been refreshed, OR
- * were refreshed before the cooldown cutoff, OR have status that's
- * older than their underlying action data. Refresh actions, call
+ * were refreshed before the cooldown cutoff, OR have a vote or a latest
+ * action their status doesn't reflect yet. Refresh actions, call
  * `reconcileStatus`, write currentStatus/currentStatusDate +
  * latestActionText/Date when the data says so, and ALWAYS stamp
  * lastActionRefreshAt so each pass advances the queue.
@@ -55,26 +61,20 @@ const REFRESH_COOLDOWN_HOURS = 6;
 // waited up to 6 more hours for the bill's next turn. Under an hour, so the
 // hourly run never misses by the few seconds a refresh takes.
 const VOTED_RETRY_MINUTES = 45;
-// Latest-action evidence (see the evidence pass below) gets at most this
-// many slots per run, so a large backlog drains steadily without starving
-// the routine refresh of live bills.
+// Bills with an unread latest action (see the evidence pass below) get at
+// most this many slots per run, so a large backlog drains steadily without
+// starving the routine refresh of live bills.
 const EVIDENCE_LIMIT = 10;
-// congress.gov latest-action text that only a later status can explain.
-// Terminal: any status short of enacted is behind (veto rows included —
-// reconcileStatus decides what the action log supports).
-const TERMINAL_EVIDENCE =
-  "became (public|private) law|signed by (the )?president|presented to (the )?president|vetoed by (the )?president|pocket vetoed";
-// Passage: only contradicts a bill still stored as introduced/reported.
-const PASSAGE_EVIDENCE =
-  "passed/agreed to in (house|senate)|^passed (the )?(house|senate)|received in the (house|senate)|resolution agreed to in (house|senate)|considered,? and agreed to|message on (house|senate) action sent";
-// The other chamber acting on a bill also means its own chamber passed
-// it: a House bill reaches the Senate calendar or a Senate committee
-// ("Read twice and referred to the Committee on Finance.") only after
-// House passage, and a Senate bill reaches a House committee only after
-// Senate passage. "Read twice" is the Senate's own introduction wording
-// for its bills, so it counts only against House bills.
-const SENATE_ACTING = "\\msenate\\M|^read twice";
-const HOUSE_ACTING = "\\mhouse\\M";
+// An unread latest action this recent is read whatever it says. Beyond it,
+// only a bill past introduction in the current Congress, or one whose latest
+// action names a milestone its status hasn't reached, is: thousands of
+// long-quiet bills have an unread committee referral that changes nothing.
+const UNREAD_ACTION_DAYS = 60;
+// How soon to retry a past Congress's bill whose read failed. Nothing about it
+// is changing, and Congress.gov answers some with a 500 every time (three
+// Senate bills from 1835, for one), so the 6-hour cooldown would spend a dozen
+// slow calls a day on them for good.
+const ARCHIVE_RETRY_DAYS = 30;
 
 export async function GET(request: Request) {
   const expected = process.env.CRON_SECRET;
@@ -111,6 +111,14 @@ export async function GET(request: Request) {
   const recentVoteSince = new Date(
     Date.now() - STATUS_LAG_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
   );
+
+  const unreadActionSince = new Date(
+    Date.now() - UNREAD_ACTION_DAYS * 24 * 60 * 60 * 1000,
+  );
+  const archiveCutoff = new Date(
+    Date.now() - ARCHIVE_RETRY_DAYS * 24 * 60 * 60 * 1000,
+  );
+  const currentCongress = getCurrentCongress();
 
   type BatchRow = {
     id: number;
@@ -158,14 +166,21 @@ export async function GET(request: Request) {
   `;
 
   // Evidence pass: congress.gov's own latest action — kept fresh on every
-  // bill by refresh-bill-metadata — names a milestone the stored status
-  // hasn't reached. Bills imported after they'd already gone quiet were
-  // computed DORMANT/DEAD on arrival and so never entered the routine
-  // pool below: ~1,100 signed laws (the Laken Riley Act and the GENIUS
-  // Act among them, ~930 from before 2013) sat at "introduced", tiered
-  // DEAD. Any tier qualifies. Only bills whose actions haven't been
-  // fetched since that latest action do, so a bill whose action log
-  // can't explain the text is fetched once, not every run.
+  // bill by fetch-bills and refresh-bill-metadata — is one we haven't read
+  // (lib/unread-bill-actions), so the status may be behind. This is what
+  // catches everything that moves without a roll call: passage by voice vote
+  // or unanimous consent, and the President's signature. The routine pool
+  // below takes over two weeks to come round to a given bill.
+  //
+  // Any tier qualifies. Bills imported after they'd already gone quiet were
+  // computed DORMANT/DEAD on arrival and so never entered the routine pool:
+  // ~1,100 signed laws (the Laken Riley Act and the GENIUS Act among them,
+  // ~930 from before 2013) sat at "introduced", tiered DEAD.
+  //
+  // Reading a bill stores its latest action, which takes it out of this pass
+  // until Congress acts again. A read that failed is retried after the
+  // routine cooldown, or monthly for a past Congress. Introduced bills go last unless their latest action says
+  // they've moved: a referral or a hearing leaves the status where it is.
   const voteIds = priorityRows.map((r) => r.id);
   const evidenceLimit = Math.min(
     EVIDENCE_LIMIT,
@@ -176,31 +191,32 @@ export async function GET(request: Request) {
         SELECT b.id, b."billId", b."billType", b."currentStatus",
                b."currentStatusDate", b."latestActionText", b."latestActionDate"
         FROM "Bill" b
-        WHERE b."currentStatus" NOT LIKE 'enacted%'
-          AND b."latestActionDate" IS NOT NULL
+        WHERE NOT ${STATUS_SETTLED}
+          AND ${LATEST_ACTION_UNREAD}
           AND (
             b."lastActionRefreshAt" IS NULL
-            OR b."lastActionRefreshAt" < b."latestActionDate"
+            OR b."lastActionRefreshAt" < ${cooldownCutoff}
           )
           AND (
-            b."latestActionText" ~* ${TERMINAL_EVIDENCE}
+            b."latestActionDate" >= ${unreadActionSince}
             OR (
-              b."currentStatus" IN ('introduced', 'reported')
-              AND (
-                b."latestActionText" ~* ${PASSAGE_EVIDENCE}
-                OR (
-                  b."billType" LIKE 'house%'
-                  AND b."latestActionText" ~* ${SENATE_ACTING}
-                )
-                OR (
-                  b."billType" LIKE 'senate%'
-                  AND b."latestActionText" ~* ${HOUSE_ACTING}
-                )
+              b."congressNumber" >= ${currentCongress}
+              AND b."currentStatus" <> 'introduced'
+            )
+            OR (
+              (
+                b."congressNumber" >= ${currentCongress}
+                OR b."lastActionRefreshAt" IS NULL
+                OR b."lastActionRefreshAt" < ${archiveCutoff}
               )
+              AND ${STATUS_CONTRADICTED}
             )
           )
           ${voteIds.length ? Prisma.sql`AND b.id NOT IN (${Prisma.join(voteIds)})` : Prisma.empty}
-        ORDER BY b."congressNumber" DESC NULLS LAST, b."latestActionDate" DESC
+        ORDER BY
+          (b."currentStatus" <> 'introduced' OR ${STATUS_CONTRADICTED}) DESC,
+          b."congressNumber" DESC NULLS LAST,
+          b."latestActionDate" DESC
         LIMIT ${evidenceLimit};
       `
     : [];

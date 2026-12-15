@@ -614,38 +614,266 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     expect(after?.momentumComputedAt).toBeNull();
   });
 
-  it("evidence pass fetches a bill once, not again until a newer action arrives", async () => {
-    // Refreshed after its latest action: the action log has already had
-    // its chance to explain the text, so don't spend a call every run.
-    await seedBill({
-      billId: "house_bill-22-119",
-      billType: "house_bill",
-      currentStatus: "introduced",
-      momentumTier: "DEAD",
-      latestActionText: "Received in the Senate.",
-      latestActionDate: new Date("2025-04-10"),
-      lastActionRefreshAt: new Date("2025-05-01"),
-    });
-    const res = await invokeCron(GET);
-    const body = await res.json();
-    expect(body.evidenceProcessed).toBe(0);
-    expect(body.processed).toBe(0);
-  });
+  describe("unread latest actions", () => {
+    const HOUR_MS = 3_600_000;
+    const utcDay = (daysAgo: number) => {
+      const d = new Date(Date.now() - daysAgo * 24 * HOUR_MS);
+      d.setUTCHours(0, 0, 0, 0);
+      return d;
+    };
+    const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-  it("passage evidence only counts against bills still introduced or reported", async () => {
-    // Already pass_over_house: "Received in the Senate" is consistent.
-    await seedBill({
-      billId: "house_bill-23-119",
-      billType: "house_bill",
-      currentStatus: "pass_over_house",
-      momentumTier: "DEAD",
-      latestActionText: "Received in the Senate.",
-      latestActionDate: new Date("2025-04-10"),
+    function serve(path: string, actions: unknown[]) {
+      let calls = 0;
+      server.use(
+        http.get(`https://api.congress.gov/v3/bill/${path}/actions`, () => {
+          calls++;
+          return HttpResponse.json({
+            actions,
+            pagination: { count: actions.length },
+          });
+        }),
+      );
+      return () => calls;
+    }
+
+    it("reads a signature posted after we last looked, though it's dated before", async () => {
+      // H.R. 1520, the funding bill of Dec 2026: we read its actions on the
+      // day it was signed, before Congress.gov listed the signature. The day
+      // it's dated starts before that read, so it used to count as read.
+      const bill = await seedBill({
+        billId: "house_bill-1520-119",
+        billType: "house_bill",
+        currentStatus: "pass_back_house",
+        currentStatusDate: utcDay(4),
+        momentumTier: "DORMANT",
+        latestActionText: "Signed by President.",
+        latestActionDate: utcDay(3),
+        lastActionRefreshAt: new Date(utcDay(3).getTime() + 13 * HOUR_MS),
+      });
+      serve("119/hr/1520", [
+        action(iso(utcDay(3)), "Signed by President.", "Library of Congress"),
+        action("2025-02-24", "Introduced in House"),
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      expect(body.statusesReconciled).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe("enacted_signed");
     });
-    const res = await invokeCron(GET);
-    const body = await res.json();
-    expect(body.evidenceProcessed).toBe(0);
-    expect(body.processed).toBe(0);
+
+    it("reads a bill past its own chamber when the other one passes it", async () => {
+      // Passed by voice vote, so there's no roll call to notice it by.
+      const text =
+        "Passed/agreed to in Senate: Passed Senate without amendment by Voice Vote.";
+      const bill = await seedBill({
+        billId: "house_bill-24-119",
+        billType: "house_bill",
+        currentStatus: "pass_over_house",
+        currentStatusDate: utcDay(200),
+        momentumTier: "DORMANT",
+        latestActionText: text,
+        latestActionDate: utcDay(1),
+        lastActionRefreshAt: utcDay(10),
+      });
+      serve("119/hr/24", [
+        action(iso(utcDay(1)), text, "Library of Congress"),
+        action(
+          iso(utcDay(200)),
+          "Passed/agreed to in House: On passage Passed by voice vote.",
+          "Library of Congress",
+        ),
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe("passed_bill");
+    });
+
+    it.each([
+      "Motion to reconsider laid on the table Agreed to without objection.",
+      "Held at the desk.",
+    ])("takes %j as a sign an introduced bill passed", async (text) => {
+      // Older than the window in which any unread action is read, so only
+      // what it says can select it.
+      const bill = await seedBill({
+        billId: "senate_bill-380-119",
+        billType: "senate_bill",
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: text,
+        latestActionDate: utcDay(90),
+        lastActionRefreshAt: utcDay(100),
+      });
+      serve("119/s/380", [
+        action(iso(utcDay(90)), text),
+        action(
+          iso(utcDay(91)),
+          "Passed/agreed to in Senate: Passed Senate without amendment by Unanimous Consent.",
+          "Library of Congress",
+        ),
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe("pass_over_senate");
+    });
+
+    it("reads a bill once, not again until a newer action arrives", async () => {
+      await seedBill({
+        billId: "house_bill-22-119",
+        billType: "house_bill",
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: "Subcommittee Hearings Held",
+        latestActionDate: utcDay(5),
+        lastActionRefreshAt: utcDay(8),
+      });
+      const calls = serve("119/hr/22", [
+        action(iso(utcDay(5)), "Subcommittee Hearings Held"),
+      ]);
+
+      expect((await (await invokeCron(GET)).json()).evidenceProcessed).toBe(1);
+      // Past the cooldown, so only the stored action keeps it out.
+      await getTestPrisma().bill.updateMany({
+        data: { lastActionRefreshAt: new Date(Date.now() - 7 * HOUR_MS) },
+      });
+      expect((await (await invokeCron(GET)).json()).evidenceProcessed).toBe(0);
+      expect(calls()).toBe(1);
+
+      await getTestPrisma().bill.updateMany({
+        data: {
+          latestActionText:
+            "Subcommittee Consideration and Mark-up Session Held",
+          latestActionDate: utcDay(1),
+        },
+      });
+      expect((await (await invokeCron(GET)).json()).evidenceProcessed).toBe(1);
+    });
+
+    it("retries a failed read after the cooldown, not every run", async () => {
+      // H.R. 1501, Dec 2026: a read that failed stamped the bill, and its
+      // action from September was still missing three months later.
+      const seed = (number: number, refreshedHoursAgo: number) =>
+        seedBill({
+          billId: `house_bill-${number}-119`,
+          billType: "house_bill",
+          currentStatus: "pass_over_house",
+          momentumTier: "DEAD",
+          latestActionText: "Received in the Senate.",
+          latestActionDate: new Date("2025-04-10"),
+          lastActionRefreshAt: new Date(
+            Date.now() - refreshedHoursAgo * HOUR_MS,
+          ),
+        });
+      await seed(25, 5);
+      const due = await seed(26, 7);
+      serve("119/hr/26", [action("2025-04-10", "Received in the Senate.")]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      expect(
+        await getTestPrisma().billAction.count({ where: { billId: due.id } }),
+      ).toBe(1);
+    });
+
+    it("retries a past Congress's failed read monthly", async () => {
+      const seed = (number: number, refreshedDaysAgo: number) =>
+        seedBill({
+          billId: `house_bill-${number}-114`,
+          billType: "house_bill",
+          congressNumber: 114,
+          currentStatus: "introduced",
+          momentumTier: "DEAD",
+          latestActionText: "Became Public Law No: 114-140.",
+          latestActionDate: new Date("2016-03-30"),
+          lastActionRefreshAt: utcDay(refreshedDaysAgo),
+        });
+      await seed(1830, 20);
+      const due = await seed(1831, 40);
+      serve("114/hr/1831", [
+        action(
+          "2016-03-30",
+          "Became Public Law No: 114-140.",
+          "Library of Congress",
+        ),
+        action("2016-03-30", "Signed by President.", "Library of Congress"),
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: due.id },
+      });
+      expect(after.currentStatus).toBe("enacted_signed");
+    });
+
+    it("leaves quiet introduced bills and settled ones alone", async () => {
+      // Thousands of introduced bills have an old referral we never stored.
+      await seedBill({
+        billId: "house_bill-27-119",
+        billType: "house_bill",
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: "Referred to the House Committee on the Judiciary.",
+        latestActionDate: utcDay(200),
+      });
+      await seedBill({
+        billId: "senate_resolution-28-119",
+        billType: "senate_resolution",
+        currentStatus: "passed_simpleres",
+        momentumTier: "DEAD",
+        latestActionText: "Message on Senate action sent to the House.",
+        latestActionDate: utcDay(1),
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(0);
+      expect(body.processed).toBe(0);
+    });
+
+    it("reads bills that moved ahead of newer hearings and referrals", async () => {
+      const introduced = (number: number) =>
+        seedBill({
+          billId: `house_bill-${number}-119`,
+          billType: "house_bill",
+          currentStatus: "introduced",
+          momentumTier: "DEAD",
+          latestActionText: "Subcommittee Hearings Held",
+          latestActionDate: utcDay(1),
+        });
+      for (let n = 300; n < 310; n++) await introduced(n);
+      const moved = await seedBill({
+        billId: "house_bill-310-119",
+        billType: "house_bill",
+        currentStatus: "pass_over_house",
+        momentumTier: "DEAD",
+        latestActionText: "Received in the Senate.",
+        latestActionDate: utcDay(3),
+      });
+      for (let n = 300; n <= 310; n++) {
+        serve(`119/hr/${n}`, [
+          action(iso(utcDay(3)), "Received in the Senate."),
+        ]);
+      }
+
+      // Ten slots for eleven bills.
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(10);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: moved.id },
+      });
+      expect(after.lastActionRefreshAt).not.toBeNull();
+    });
   });
 
   it("evidence pass treats the other chamber acting as passage of the bill's own chamber", async () => {

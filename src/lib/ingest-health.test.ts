@@ -11,12 +11,14 @@ import {
   evaluateIngestHealth,
   evaluateScheduler,
   evaluateSenateVotes,
+  evaluateUnreadActions,
   jobStaleLimitHours,
   rollCallPassed,
   senateRollCallNumber,
   type BillContentSignal,
   type CronJobSignal,
   type PassageVoteSignal,
+  type UnreadActionSignal,
 } from "./ingest-health";
 
 const NOW = new Date("2026-06-16T12:00:00Z");
@@ -519,6 +521,9 @@ describe("rollCallPassed", () => {
 });
 
 describe("evaluateBillStatusLag", () => {
+  // Votes are stored as Eastern wall-clock time in UTC fields; NOW is in
+  // daylight time, four hours behind.
+  const votedHoursAgo = (h: number) => hoursAgo(h + 4);
   const vote = (overrides: Partial<PassageVoteSignal>): PassageVoteSignal => ({
     billId: "house_bill-185-119",
     currentStatus: "introduced",
@@ -526,7 +531,7 @@ describe("evaluateBillStatusLag", () => {
     chamber: "house",
     rollCallNumber: 333,
     category: "passage",
-    votedAt: hoursAgo(16.5),
+    votedAt: votedHoursAgo(28.5),
     yea: 419,
     nay: 4,
     ...overrides,
@@ -537,14 +542,16 @@ describe("evaluateBillStatusLag", () => {
     expect(breaches).toHaveLength(1);
     expect(breaches[0].pipeline).toBe("bill-status");
     expect(breaches[0].detail).toContain(
-      'house_bill-185-119 (House roll 333, 419–4, 16.5h ago; status still "introduced", actions last refreshed 18.0h ago)',
+      'house_bill-185-119 (House roll 333, 419–4, 28.5h ago; status still "introduced", actions last refreshed 18.0h ago)',
     );
   });
 
-  it("gives the pipeline 12 hours", () => {
-    expect(
-      evaluateBillStatusLag(NOW, [vote({ votedAt: hoursAgo(11) })]),
-    ).toEqual([]);
+  it("gives the pipeline 24 hours from when the vote was cast", () => {
+    const at = (h: number) =>
+      evaluateBillStatusLag(NOW, [vote({ votedAt: votedHoursAgo(h) })]);
+    // Read as UTC, the stored time would put this one 27 hours back.
+    expect(at(23)).toEqual([]);
+    expect(at(25)).toHaveLength(1);
   });
 
   it("ignores votes that failed", () => {
@@ -569,12 +576,107 @@ describe("evaluateBillStatusLag", () => {
 
   it("lists each bill once, by its latest passing vote", () => {
     const breaches = evaluateBillStatusLag(NOW, [
-      vote({ rollCallNumber: 300, votedAt: hoursAgo(40) }),
+      vote({ rollCallNumber: 300, votedAt: votedHoursAgo(40) }),
       vote({ rollCallNumber: 333 }),
     ]);
     expect(breaches[0].detail).toMatch(/^1 bill still shows/);
     expect(breaches[0].detail).toContain("roll 333");
     expect(breaches[0].detail).not.toContain("roll 300");
+  });
+});
+
+describe("evaluateUnreadActions", () => {
+  const DAY = 24;
+  /** UTC midnight `days` days before NOW's own day. */
+  const dayBefore = (days: number) => {
+    const d = new Date(NOW.getTime() - days * DAY * 3_600_000);
+    d.setUTCHours(0, 0, 0, 0);
+    return d;
+  };
+  // H.R. 1520 as it stood in Dec 2026: signed, still "Passed House".
+  const bill = (
+    overrides: Partial<UnreadActionSignal> = {},
+  ): UnreadActionSignal => ({
+    billId: "house_bill-1520-119",
+    currentStatus: "pass_back_house",
+    latestActionText: "Signed by President.",
+    latestActionDate: dayBefore(3),
+    congressUpdatedAt: dayBefore(3),
+    lastActionRefreshAt: hoursAgo(3 * DAY),
+    ...overrides,
+  });
+
+  it("flags a bill whose latest action we haven't read", () => {
+    const breaches = evaluateUnreadActions(NOW, [bill()]);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("bill-actions");
+    expect(breaches[0].detail).toMatch(/^1 bill may show an old status/);
+    expect(breaches[0].detail).toContain(
+      'house_bill-1520-119 ("pass_back_house"',
+    );
+    expect(breaches[0].detail).toContain("Signed by President.");
+  });
+
+  it("gives the job a day from the end of the day it was posted", () => {
+    const at = (days: number) =>
+      evaluateUnreadActions(NOW, [
+        bill({
+          latestActionDate: dayBefore(days),
+          congressUpdatedAt: dayBefore(days),
+        }),
+      ]);
+    expect(at(1)).toEqual([]);
+    expect(at(2)).toHaveLength(1);
+  });
+
+  it("waits for an action Congress.gov posted days late", () => {
+    expect(
+      evaluateUnreadActions(NOW, [bill({ congressUpdatedAt: dayBefore(1) })]),
+    ).toEqual([]);
+  });
+
+  it("isn't put off for good by a bill that keeps changing", () => {
+    expect(
+      evaluateUnreadActions(NOW, [
+        bill({
+          latestActionDate: dayBefore(6),
+          congressUpdatedAt: dayBefore(0),
+        }),
+      ]),
+    ).toHaveLength(1);
+  });
+
+  it("counts from the action's own day when the update day is unknown", () => {
+    expect(
+      evaluateUnreadActions(NOW, [bill({ congressUpdatedAt: null })]),
+    ).toHaveLength(1);
+  });
+
+  it("ignores actions older than the lookback", () => {
+    expect(
+      evaluateUnreadActions(NOW, [
+        bill({
+          latestActionDate: dayBefore(16),
+          congressUpdatedAt: dayBefore(16),
+        }),
+      ]),
+    ).toEqual([]);
+  });
+
+  it("names the oldest few and counts the rest", () => {
+    const [breach] = evaluateUnreadActions(
+      NOW,
+      Array.from({ length: 7 }, (_, i) =>
+        bill({
+          billId: `house_bill-${i}-119`,
+          latestActionDate: dayBefore(4 + i),
+          congressUpdatedAt: null,
+        }),
+      ),
+    );
+    expect(breach.detail).toMatch(/^7 bills .*: house_bill-6-119 /);
+    expect(breach.detail).toContain("+2 more");
+    expect(breach.detail).not.toContain("house_bill-1-119");
   });
 });
 
@@ -586,6 +688,7 @@ describe("evaluateBillContentLag", () => {
     billId: "house_bill-185-119",
     currentStatus: "passed_bill",
     currentStatusDate: hoursAgo(7 * DAY),
+    lastActionRefreshAt: hoursAgo(7 * DAY),
     contentReadAt: hoursAgo(90 * DAY),
     ...overrides,
   });
@@ -614,11 +717,27 @@ describe("evaluateBillContentLag", () => {
 
   it("gives the job three days, and stops asking after two weeks", () => {
     const at = (h: number) =>
-      evaluateBillContentLag(NOW, [bill({ currentStatusDate: hoursAgo(h) })]);
+      evaluateBillContentLag(NOW, [
+        bill({ currentStatusDate: hoursAgo(h), lastActionRefreshAt: null }),
+      ]);
     expect(at(71)).toEqual([]);
     expect(at(73)).toHaveLength(1);
     expect(at(13 * DAY)).toHaveLength(1);
     expect(at(15 * DAY)).toEqual([]);
+  });
+
+  it("counts from when we learned the status, if that was later", () => {
+    // S. 3257, Dec 2026: its status reached us days after the day it's dated.
+    const learned = (h: number) =>
+      evaluateBillContentLag(NOW, [
+        bill({
+          currentStatusDate: hoursAgo(5 * DAY),
+          lastActionRefreshAt: hoursAgo(h),
+        }),
+      ]);
+    expect(learned(1)).toEqual([]);
+    expect(learned(71)).toEqual([]);
+    expect(learned(73)).toHaveLength(1);
   });
 
   it("names the oldest few and counts the rest", () => {
