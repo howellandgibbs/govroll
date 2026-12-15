@@ -172,13 +172,21 @@ describe("GET /api/cron/ingest-health", () => {
         latestActionText: "Message on Senate action sent to the House.",
         latestActionDate: utcDaysAgo(2),
       });
-      await getTestPrisma().billAction.create({
-        data: {
-          billId: bill.id,
-          actionDate: utcDaysAgo(3),
-          chamber: "Senate",
-          text: "Passed Senate with an amendment by Yea-Nay Vote. 68 - 30. Record Vote Number: 260.",
-        },
+      await getTestPrisma().billAction.createMany({
+        data: [
+          {
+            billId: bill.id,
+            actionDate: utcDaysAgo(3),
+            chamber: "Senate",
+            text: "Passed Senate with an amendment by Yea-Nay Vote. 68 - 30. Record Vote Number: 260.",
+          },
+          {
+            billId: bill.id,
+            actionDate: utcDaysAgo(2),
+            chamber: "Senate",
+            text: "Message on Senate action sent to the House.",
+          },
+        ],
       });
 
       const res = await invokeCron(GET);
@@ -283,7 +291,11 @@ describe("GET /api/cron/ingest-health", () => {
       billId: number,
       opts: { yea: number; nay: number; hoursAgo: number; category?: string },
     ) {
-      const votedAt = new Date(Date.now() - opts.hoursAgo * 3_600_000);
+      // Stored as Eastern wall-clock time in UTC fields, as fetch-votes does.
+      const castAt = new Date(Date.now() - opts.hoursAgo * 3_600_000);
+      const votedAt = new Date(
+        `${castAt.toLocaleString("sv-SE", { timeZone: "America/New_York" }).replace(" ", "T")}Z`,
+      );
       const ballots = [
         ...Array(opts.yea).fill("Yea"),
         ...Array(opts.nay).fill("Nay"),
@@ -314,10 +326,10 @@ describe("GET /api/cron/ingest-health", () => {
       });
     }
 
-    it("flags a bill the House passed hours ago that still shows introduced", async () => {
+    it("flags a bill the House passed over a day ago that still shows introduced", async () => {
       await seedFreshCursors();
       const bill = await seedQuietBill();
-      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 16 });
+      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 30 });
 
       const body = await (await invokeCron(GET)).json();
       expect(body.healthy).toBe(false);
@@ -328,13 +340,22 @@ describe("GET /api/cron/ingest-health", () => {
       );
     });
 
+    it("gives Congress.gov a day to list the vote", async () => {
+      await seedFreshCursors();
+      const bill = await seedQuietBill();
+      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 22 });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
+    });
+
     it("stays healthy once the status caught up", async () => {
       await seedFreshCursors();
       const bill = await seedQuietBill({
         currentStatus: "pass_over_house",
-        currentStatusDate: new Date(Date.now() - 16 * 3_600_000),
+        currentStatusDate: new Date(Date.now() - 30 * 3_600_000),
       });
-      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 16 });
+      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 30 });
 
       const body = await (await invokeCron(GET)).json();
       expect(body.healthy).toBe(true);
@@ -346,8 +367,69 @@ describe("GET /api/cron/ingest-health", () => {
       await rollCall(bill.id, {
         yea: 3,
         nay: 2,
-        hoursAgo: 16,
+        hoursAgo: 30,
         category: "passage_suspension",
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
+    });
+  });
+
+  describe("a latest action we haven't read", () => {
+    const utcDay = (daysAgo: number) => {
+      const d = new Date(Date.now() - daysAgo * 86_400_000);
+      d.setUTCHours(0, 0, 0, 0);
+      return d;
+    };
+    const seedSigned = (overrides: Parameters<typeof seedBill>[0] = {}) =>
+      seedBill({
+        billId: "house_bill-1520-119",
+        billType: "house_bill",
+        currentStatus: "pass_back_house",
+        currentStatusDate: utcDay(20),
+        latestActionText: "Signed by President.",
+        latestActionDate: utcDay(4),
+        lastActionRefreshAt: utcDay(3),
+        lastMetadataRefreshAt: new Date(),
+        ...overrides,
+      });
+
+    it("flags a bill that was signed days ago and still says passed", async () => {
+      await seedFreshCursors();
+      await seedSigned();
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(false);
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("bill-actions");
+      expect(body.breaches[0].detail).toContain("house_bill-1520-119");
+    });
+
+    it("stays healthy once we've read the action, whatever the status", async () => {
+      await seedFreshCursors();
+      // "Presented to President" leaves a bill at passed_bill, correctly.
+      const bill = await seedSigned({
+        currentStatus: "passed_bill",
+        latestActionText: "Presented to President.",
+      });
+      await getTestPrisma().billAction.create({
+        data: {
+          billId: bill.id,
+          actionDate: utcDay(4),
+          text: "Presented to President.",
+        },
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
+    });
+
+    it("ignores introduced bills with an unread hearing or referral", async () => {
+      await seedFreshCursors();
+      await seedSigned({
+        currentStatus: "introduced",
+        latestActionText: "Subcommittee Hearings Held",
       });
 
       const body = await (await invokeCron(GET)).json();
@@ -376,6 +458,18 @@ describe("GET /api/cron/ingest-health", () => {
       expect(body.breaches).toHaveLength(1);
       expect(body.breaches[0].pipeline).toBe("bill-content");
       expect(body.breaches[0].detail).toContain("house_bill-185-119");
+    });
+
+    it("gives the job time when the status itself reached us late", async () => {
+      await seedFreshCursors();
+      const bill = await seedPassedBill(daysAgo(90));
+      await getTestPrisma().bill.update({
+        where: { id: bill.id },
+        data: { lastActionRefreshAt: new Date() },
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
     });
 
     it("stays healthy once it has", async () => {

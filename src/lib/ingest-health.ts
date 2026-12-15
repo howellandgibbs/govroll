@@ -1,3 +1,5 @@
+import { voteCastAt } from "@/lib/vote-time";
+
 /**
  * Ingest health evaluation — the detector for the failure modes the per-request
  * cron alerts can't see.
@@ -38,12 +40,16 @@
  *
  *   5. The site showing the wrong thing even though every job ran: a bill
  *      whose chamber passed it in a recorded vote still shows an earlier
- *      status hours later. That's the outcome the whole pipeline exists for,
+ *      status a day later. That's the outcome the whole pipeline exists for,
  *      checked directly instead of inferred from cursors (the H.R. 185 miss on
- *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours). Or a
- *      bill that has moved still shows the title, summary and text we read
- *      before it did, which after a rewrite can be another bill's (H.R. 185
- *      again, ten days later).
+ *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours). Most
+ *      bills move without a recorded vote, by voice vote, unanimous consent or
+ *      the President's signature, so a bill whose latest action we still
+ *      haven't read counts too (77 bills behind on Dec 15 2026, the signed
+ *      funding bill among them, while this check said healthy). Or a bill that
+ *      has moved still shows the title, summary and text we read before it
+ *      did, which after a rewrite can be another bill's (H.R. 185 again, ten
+ *      days later).
  *
  * This module is pure so it can be unit-tested without a DB; the route gathers
  * the signals and does the alerting.
@@ -423,8 +429,10 @@ export const PASSAGE_VOTE_CATEGORIES = [
 
 /** Hours after a passing vote that the bill may still show an earlier
  *  status. The tick heals it within the hour once Congress.gov lists the
- *  action; Congress.gov usually does so the same day. */
-export const STATUS_LAG_HOURS = 12;
+ *  action, usually the next morning: the votes of Dec 2026 took 10 to 19
+ *  hours, and at 12 this paged 22 times in four days for bills that were
+ *  about to catch up. */
+export const STATUS_LAG_HOURS = 24;
 
 /** Votes older than this aren't checked: a gap that old is a backfill job,
  *  and without the bound one anomaly would page forever. */
@@ -439,6 +447,7 @@ export interface PassageVoteSignal {
   chamber: string | null;
   rollCallNumber: number | null;
   category: string;
+  /** RepresentativeVote.votedAt as stored: Eastern time in UTC fields. */
   votedAt: Date;
   yea: number;
   nay: number;
@@ -472,18 +481,20 @@ export function evaluateBillStatusLag(
 ): HealthBreach[] {
   const oldest = now.getTime() - STATUS_LAG_LOOKBACK_DAYS * MS_PER_DAY;
   const dueBy = now.getTime() - STATUS_LAG_HOURS * MS_PER_HOUR;
-  const latestByBill = new Map<string, PassageVoteSignal>();
+  const latestByBill = new Map<string, PassageVoteSignal & { castAt: Date }>();
   for (const v of votes) {
-    const t = v.votedAt.getTime();
+    const castAt = voteCastAt(v.votedAt);
+    const t = castAt.getTime();
     if (t < oldest || t > dueBy) continue;
     if (!rollCallPassed(v.category, v.yea, v.nay)) continue;
     const seen = latestByBill.get(v.billId);
-    if (!seen || seen.votedAt.getTime() < t) latestByBill.set(v.billId, v);
+    if (!seen || seen.castAt.getTime() < t)
+      latestByBill.set(v.billId, { ...v, castAt });
   }
   if (latestByBill.size === 0) return [];
 
   const list = [...latestByBill.values()].sort(
-    (a, b) => a.votedAt.getTime() - b.votedAt.getTime(),
+    (a, b) => a.castAt.getTime() - b.castAt.getTime(),
   );
   const hoursAgo = (d: Date) => (now.getTime() - d.getTime()) / MS_PER_HOUR;
   const named = list.slice(0, MAX_LISTED).map((v) => {
@@ -494,7 +505,7 @@ export function evaluateBillStatusLag(
     const refreshed = v.lastActionRefreshAt
       ? `actions last refreshed ${formatHours(hoursAgo(v.lastActionRefreshAt))} ago`
       : "actions never refreshed";
-    return `${v.billId} (${chamber}${roll} ${v.yea}–${v.nay}, ${formatHours(hoursAgo(v.votedAt))} ago; status still "${v.currentStatus}", ${refreshed})`;
+    return `${v.billId} (${chamber}${roll} ${v.yea}–${v.nay}, ${formatHours(hoursAgo(v.castAt))} ago; status still "${v.currentStatus}", ${refreshed})`;
   });
   if (list.length > MAX_LISTED) named.push(`+${list.length - MAX_LISTED} more`);
   const n = list.length;
@@ -507,12 +518,83 @@ export function evaluateBillStatusLag(
 }
 
 // ---------------------------------------------------------------------------
+// The outcome: bill status after Congress acts without a recorded vote.
+// ---------------------------------------------------------------------------
+
+/** Hours after Congress.gov posts a bill's latest action that we may still not
+ *  have read it. backfill-bill-actions puts these ahead of its routine
+ *  refresh, up to ten an hour, so a day is many runs. */
+export const UNREAD_ACTION_LAG_HOURS = 24;
+
+/** Actions older than this aren't checked; same reason as
+ *  STATUS_LAG_LOOKBACK_DAYS. */
+export const UNREAD_ACTION_LOOKBACK_DAYS = 14;
+
+/** Congress.gov may post an action days after the day it's dated. Its update
+ *  date says when, but later changes move that too, so it only counts for this
+ *  long: a bill that changes daily can't put the check off for good. */
+const MAX_POSTING_DELAY_DAYS = 3;
+
+/** A bill past introduction (or that should be) whose latest action isn't in
+ *  the history we've stored, so its status may predate it. */
+export interface UnreadActionSignal {
+  billId: string;
+  currentStatus: string;
+  latestActionText: string;
+  /** A UTC day with no time, as is congressUpdatedAt. */
+  latestActionDate: Date;
+  congressUpdatedAt: Date | null;
+  lastActionRefreshAt: Date | null;
+}
+
+/** One breach listing the bills whose latest action Congress.gov posted more
+ *  than UNREAD_ACTION_LAG_HOURS ago (within the lookback) and we haven't read. */
+export function evaluateUnreadActions(
+  now: Date,
+  bills: readonly UnreadActionSignal[],
+): HealthBreach[] {
+  const oldest = now.getTime() - UNREAD_ACTION_LOOKBACK_DAYS * MS_PER_DAY;
+  const dueBy = now.getTime() - UNREAD_ACTION_LAG_HOURS * MS_PER_HOUR;
+  const late = bills
+    .filter((b) => {
+      const actedOn = b.latestActionDate.getTime();
+      if (actedOn < oldest) return false;
+      const postedOn = Math.min(
+        Math.max(actedOn, b.congressUpdatedAt?.getTime() ?? 0),
+        actedOn + MAX_POSTING_DELAY_DAYS * MS_PER_DAY,
+      );
+      // Both are whole days, so count from the end of the day.
+      return postedOn + MS_PER_DAY <= dueBy;
+    })
+    .sort(
+      (a, b) => a.latestActionDate.getTime() - b.latestActionDate.getTime(),
+    );
+  if (late.length === 0) return [];
+
+  const day = (d: Date) => d.toISOString().slice(0, 10);
+  const named = late
+    .slice(0, MAX_LISTED)
+    .map(
+      (b) =>
+        `${b.billId} ("${b.currentStatus}", but on ${day(b.latestActionDate)}: "${oneLine(b.latestActionText, 80)}"; actions last refreshed ${b.lastActionRefreshAt ? day(b.lastActionRefreshAt) : "never"})`,
+    );
+  if (late.length > MAX_LISTED) named.push(`+${late.length - MAX_LISTED} more`);
+  const one = late.length === 1;
+  return [
+    {
+      pipeline: "bill-actions",
+      detail: `${late.length} bill${one ? "" : "s"} may show an old status: we haven't read ${one ? "its" : "their"} latest action, posted over ${UNREAD_ACTION_LAG_HOURS}h ago: ${named.join(", ")} — backfill-bill-actions isn't reaching ${one ? "it" : "them"}, or Congress.gov keeps failing for ${one ? "it" : "them"}`,
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
 // The outcome: bill content after a status change.
 // ---------------------------------------------------------------------------
 
-/** Hours after a bill's status changes that its title, summary and text may
- *  still be the ones we read before. Statuses are dated by day, can take a day
- *  to reach us, and backfill-bill-text then runs every 2h. */
+/** Hours after we learn a bill's new status that its title, summary and text
+ *  may still be the ones we read before. Congress.gov can take a day or two to
+ *  post them, and backfill-bill-text runs every 2h. */
 export const CONTENT_LAG_HOURS = 72;
 
 /** Status changes older than this aren't checked; same reason as
@@ -525,14 +607,23 @@ export interface BillContentSignal {
   billId: string;
   currentStatus: string;
   currentStatusDate: Date;
+  /** Last time we read its actions, which is what sets its status. */
+  lastActionRefreshAt: Date | null;
   /** Last time its title, summary and text were all read without an error. */
   contentReadAt: Date | null;
 }
 
 /**
- * One breach listing the bills whose status changed more than CONTENT_LAG_HOURS
- * ago (within the lookback) and which we haven't read since. Congress may have
- * rewritten the bill in between, so the page may describe a different one.
+ * One breach listing the bills whose status changed (within the lookback) and
+ * which we haven't read since, more than CONTENT_LAG_HOURS after we learned of
+ * it. Congress may have rewritten the bill in between, so the page may describe
+ * a different one.
+ *
+ * A status is dated the day Congress acted, which can be days before we hear:
+ * on Dec 11–15 2026 this paged for three bills whose text was re-read within
+ * the hour. Nothing records when we wrote the status, so this counts from the
+ * last time we read the bill's actions, if that's later. That can only be the
+ * moment we learned or a later look, so it may page late but never early.
  */
 export function evaluateBillContentLag(
   now: Date,
@@ -543,7 +634,11 @@ export function evaluateBillContentLag(
   const stale = bills
     .filter((b) => {
       const changedAt = b.currentStatusDate.getTime();
-      if (changedAt < oldest || changedAt > dueBy) return false;
+      const learnedAt = Math.max(
+        changedAt,
+        b.lastActionRefreshAt?.getTime() ?? 0,
+      );
+      if (changedAt < oldest || learnedAt > dueBy) return false;
       return b.contentReadAt === null || b.contentReadAt.getTime() < changedAt;
     })
     .sort(
@@ -564,7 +659,7 @@ export function evaluateBillContentLag(
   return [
     {
       pipeline: "bill-content",
-      detail: `${stale.length} bill${one ? "" : "s"} may still show the title, summary or text from before ${one ? "its" : "their"} status changed over ${CONTENT_LAG_HOURS}h ago: ${named.join(", ")} — backfill-bill-text isn't reaching ${one ? "it" : "them"}, or Congress.gov keeps failing for ${one ? "it" : "them"}`,
+      detail: `${stale.length} bill${one ? "" : "s"} may still show the title, summary or text from before ${one ? "its" : "their"} status changed, over ${CONTENT_LAG_HOURS}h after we learned it had: ${named.join(", ")} — backfill-bill-text isn't reaching ${one ? "it" : "them"}, or Congress.gov keeps failing for ${one ? "it" : "them"}`,
     },
   ];
 }
