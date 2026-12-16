@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { http, HttpResponse } from "msw";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { delay, http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/backfill-bill-actions/route";
 import { server } from "../msw-server";
 import { getTestPrisma } from "../db";
@@ -61,7 +61,21 @@ async function seedPassedButStale() {
   return bill;
 }
 
+/** Set the clock to today at `hour` UTC. Only Date is faked: the database
+ *  client and MSW need real timers. */
+function setHour(hour: number) {
+  const now = new Date();
+  now.setUTCHours(hour, 0, 20, 0);
+  vi.useFakeTimers({ now, toFake: ["Date"] });
+}
+
 describe("GET /api/cron/backfill-bill-actions", () => {
+  // An hour whose run searches old votes and actions too.
+  beforeEach(() => setHour(12));
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("rejects missing auth", async () => {
     const res = await invokeCron(GET, { auth: null });
     expect(res.status).toBe(401);
@@ -876,6 +890,86 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     });
   });
 
+  describe("between full searches", () => {
+    const DAY_MS = 24 * 3_600_000;
+
+    it("still reads a recent vote and a recent action", async () => {
+      setHour(13);
+      const voted = await seedBill({
+        billId: "house_bill-401-119",
+        billType: "house_bill",
+        currentStatus: "introduced",
+        currentStatusDate: new Date("2025-01-03"),
+        momentumTier: "DEAD",
+      });
+      const member = await seedRepresentative();
+      await getTestPrisma().representativeVote.create({
+        data: {
+          representativeId: member.id,
+          billId: voted.id,
+          vote: "Yea",
+          rollCallNumber: 401,
+          chamber: "house",
+          votedAt: new Date(Date.now() - DAY_MS),
+          category: "passage",
+        },
+      });
+      await seedBill({
+        billId: "house_bill-402-119",
+        billType: "house_bill",
+        currentStatus: "pass_over_house",
+        momentumTier: "DEAD",
+        latestActionText: "Received in the Senate.",
+        latestActionDate: new Date(Date.now() - 50 * DAY_MS),
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.fullSearch).toBe(false);
+      expect(body.priorityProcessed).toBe(1);
+      expect(body.evidenceProcessed).toBe(1);
+    });
+
+    it("leaves old votes and old actions for the next full one", async () => {
+      const voted = await seedBill({
+        billId: "house_bill-403-119",
+        billType: "house_bill",
+        currentStatus: "introduced",
+        currentStatusDate: new Date("2025-01-03"),
+        momentumTier: "DEAD",
+      });
+      const member = await seedRepresentative();
+      await getTestPrisma().representativeVote.create({
+        data: {
+          representativeId: member.id,
+          billId: voted.id,
+          vote: "Yea",
+          rollCallNumber: 403,
+          chamber: "house",
+          votedAt: new Date(Date.now() - 30 * DAY_MS),
+          category: "passage",
+        },
+      });
+      await seedBill({
+        billId: "house_bill-404-119",
+        billType: "house_bill",
+        currentStatus: "pass_over_house",
+        momentumTier: "DEAD",
+        latestActionText: "Received in the Senate.",
+        latestActionDate: new Date(Date.now() - 90 * DAY_MS),
+      });
+
+      setHour(14);
+      const between = await (await invokeCron(GET)).json();
+      expect(between.processed).toBe(0);
+
+      setHour(15);
+      const full = await (await invokeCron(GET)).json();
+      expect(full.fullSearch).toBe(true);
+      expect(full.priorityProcessed).toBe(1);
+      expect(full.evidenceProcessed).toBe(1);
+    });
+  });
+
   it("evidence pass treats the other chamber acting as passage of the bill's own chamber", async () => {
     // H.R. 29 (the House's Laken Riley Act) shape: passed the House, then
     // the Senate's referral became its latest action. "Read twice" has
@@ -999,6 +1093,85 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       where: { id: bill.id },
     });
     expect(after?.lastActionRefreshAt).toBeNull();
+  });
+
+  describe("reading several bills at once", () => {
+    const ANY_ACTIONS_URL =
+      "https://api.congress.gov/v3/bill/119/hr/:number/actions";
+
+    async function seedLiveBills(count: number) {
+      for (let n = 0; n < count; n++) {
+        await seedBill({
+          billId: `house_bill-${500 + n}-119`,
+          billType: "house_bill",
+          momentumTier: "ACTIVE",
+        });
+      }
+    }
+
+    it("has three requests open at most, and reads every bill", async () => {
+      await seedLiveBills(8);
+      let open = 0;
+      let peak = 0;
+      server.use(
+        http.get(ANY_ACTIONS_URL, async () => {
+          peak = Math.max(peak, ++open);
+          await delay(30);
+          open--;
+          return HttpResponse.json({ actions: [INTRODUCED] });
+        }),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.processed).toBe(8);
+      expect(body.timedOut).toBe(false);
+      expect(peak).toBe(3);
+      expect(await getTestPrisma().billAction.count()).toBe(8);
+    });
+
+    it("starts no more bills once its time is up", async () => {
+      await seedLiveBills(8);
+      server.use(
+        http.get(ANY_ACTIONS_URL, async () => {
+          await delay(30);
+          vi.setSystemTime(Date.now() + 60_000);
+          return HttpResponse.json({ actions: [INTRODUCED] });
+        }),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.timedOut).toBe(true);
+      // The three under way when time ran out still finish.
+      expect(body.processed).toBe(3);
+      expect(
+        await getTestPrisma().bill.count({
+          where: { lastActionRefreshAt: null },
+        }),
+      ).toBe(5);
+    });
+
+    it("starts no more bills once Congress.gov's quota is spent", async () => {
+      await seedLiveBills(8);
+      let calls = 0;
+      server.use(
+        http.get(ANY_ACTIONS_URL, () => {
+          calls++;
+          return new HttpResponse(null, {
+            status: 429,
+            headers: { "Retry-After": "3600" },
+          });
+        }),
+      );
+
+      const res = await invokeCron(GET);
+      expect(res.status).toBe(503);
+      expect(calls).toBeLessThanOrEqual(3);
+      expect(
+        await getTestPrisma().bill.count({
+          where: { lastActionRefreshAt: null },
+        }),
+      ).toBe(8);
+    });
   });
 
   it("heals a bill whose passage vote is linked but whose status is stale", async () => {
