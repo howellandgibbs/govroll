@@ -130,6 +130,10 @@ was never applied — the thumbs-up/-down endpoint silently returned 500
 for 3 days before anyone noticed. We never want to learn about a missed
 migration from a user's broken click again.
 
+### Sign-in check
+
+`.github/workflows/sign-in-check.yml` clicks "Continue with Google" on www.govroll.com daily and after each deploy, and fails if Google's sign-in page doesn't open. In Dec 2026 Google changed its button and broke sign-in with no deploy on our side, so PR checks alone can't cover it. Run it by hand from `Actions → Sign-in check`.
+
 ### Ingestion (pg_cron tick)
 
 Supabase `pg_cron` calls `/api/cron/tick` every 5 minutes (job `govroll-tick`, set up by `scripts/setup-cron-tick.sql`). The tick runs whichever jobs are due under the schedule in `src/lib/cron-schedule.ts`, side by side in one request, and records each run in the `CronJob` table (last status, duration, response, and the month's busy seconds). Every job is an idempotent, `CRON_SECRET`-gated endpoint under `/api/cron/`. The tick calls the `run.app` URL, not govroll.com, because a tick can run up to 285 s and Cloudflare cuts proxied requests at about 125 s.
