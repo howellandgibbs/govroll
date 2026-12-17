@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { redirect } from "next/navigation";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { safeNextPath } from "@/lib/safe-redirect";
 import type { EmailOtpType } from "@supabase/supabase-js";
@@ -6,9 +6,11 @@ import type { EmailOtpType } from "@supabase/supabase-js";
 /**
  * Handles email confirmation via OTP token_hash.
  * Supabase sends this link format for email verification and password recovery.
+ *
+ * Redirects use a path, for the reason given in ../callback/route.ts.
  */
 export async function GET(request: Request) {
-  const { searchParams, origin } = new URL(request.url);
+  const { searchParams } = new URL(request.url);
   const token_hash = searchParams.get("token_hash");
   const type = searchParams.get("type") as EmailOtpType | null;
   const next = safeNextPath(searchParams.get("next"));
@@ -19,11 +21,11 @@ export async function GET(request: Request) {
 
     if (!error) {
       if (type === "recovery") {
-        return NextResponse.redirect(`${origin}/auth/update-password`);
+        redirect("/auth/update-password");
       }
-      return NextResponse.redirect(`${origin}${next}`);
+      redirect(next);
     }
   }
 
-  return NextResponse.redirect(`${origin}/?auth_error=true`);
+  redirect("/?auth_error=true");
 }

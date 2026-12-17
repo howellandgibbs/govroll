@@ -132,7 +132,7 @@ migration from a user's broken click again.
 
 ### Sign-in check
 
-`.github/workflows/sign-in-check.yml` clicks "Continue with Google" on www.govroll.com daily and after each deploy, and fails if Google's sign-in page doesn't open. In Dec 2026 Google changed its button and broke sign-in with no deploy on our side, so PR checks alone can't cover it. Run it by hand from `Actions → Sign-in check`.
+`.github/workflows/sign-in-check.yml` clicks "Continue with Google" on www.govroll.com daily and after each deploy, and fails if Google's sign-in page doesn't open or the pages people return through send them anywhere but the site. In Dec 2026 Google changed its button and broke sign-in with no deploy on our side, so PR checks alone can't cover it. Run it by hand from `Actions → Sign-in check`.
 
 ### Ingestion (pg_cron tick)
 

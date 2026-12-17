@@ -9,12 +9,30 @@ import { expect, test, type Page } from "@playwright/test";
  * Runs daily and after each deploy (.github/workflows/sign-in-check.yml). By
  * hand: PLAYWRIGHT_BASE_URL=https://www.govroll.com npx playwright test google-sign-in
  */
-test("Continue with Google opens Google's sign-in page", async ({ page }) => {
-  test.skip(
-    !process.env.PLAYWRIGHT_BASE_URL,
-    "Google only serves its button to origins listed on the OAuth client, and localhost isn't one.",
-  );
+test.skip(
+  !process.env.PLAYWRIGHT_BASE_URL,
+  "Checks the live site: Google only serves its button to origins listed on the OAuth client (localhost isn't one), and only the live server has the container address the redirect check is about.",
+);
 
+/**
+ * Every redirect sign-in, password reset and email confirmation returns through
+ * these routes. In Dec 2026 they sent people to the server's own address,
+ * https://0.0.0.0:8080. With no code they redirect the same way, to the home
+ * page with an error, so this needs no account.
+ */
+for (const path of ["/auth/callback", "/auth/confirm"]) {
+  test(`${path} sends people back to the site`, async ({
+    request,
+    baseURL,
+  }) => {
+    const response = await request.get(path, { maxRedirects: 0 });
+    expect(response.status()).toBe(307);
+    const target = new URL(response.headers().location, response.url());
+    expect(target.origin).toBe(new URL(baseURL!).origin);
+  });
+}
+
+test("Continue with Google opens Google's sign-in page", async ({ page }) => {
   // The query string skips Cloudflare's cache, which can hold the previous
   // build's page for a while after a deploy.
   await page.goto(`/about?sign-in-check=${Date.now()}`);

@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
+import { SITE_URL } from "@/lib/site-url";
 import {
-  SITE_URL,
   SITEMAP_PAGE_SIZE,
   billSitemapName,
   renderSitemapIndex,

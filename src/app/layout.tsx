@@ -6,6 +6,7 @@ import { NavBar } from "@/components/nav-bar";
 import { Footer } from "@/components/footer";
 import { BfcacheReload } from "@/components/bfcache-reload";
 import { QueryProvider } from "@/components/query-provider";
+import { SITE_URL } from "@/lib/site-url";
 
 // Roll Call carries exactly two families (docs/design/roll-call.md):
 // Public Sans for body/UI/data, Archivo (with its width axis) for display.
@@ -24,7 +25,6 @@ const archivo = Archivo({
 const SITE_TITLE = "Govroll — See What Your Representatives Are Doing";
 const SITE_DESCRIPTION =
   "Track bills, see how your elected officials vote, and make your voice heard in the legislative process.";
-const SITE_URL = "https://www.govroll.com";
 
 export const metadata: Metadata = {
   title: SITE_TITLE,

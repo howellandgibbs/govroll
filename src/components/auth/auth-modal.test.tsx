@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -77,6 +78,26 @@ describe("AuthModal — Google sign-in", () => {
     await waitFor(() => expect(ourGoogleButton()).toBeNull());
   });
 
+  it("doesn't start a redirect sign-in while Google's button loads", async () => {
+    render(<AuthModal open onOpenChange={vi.fn()} />);
+    // Google's script hasn't answered yet.
+    expect(ourGoogleButton()).toBeDisabled();
+
+    fireEvent.click(ourGoogleButton()!);
+    expect(signInWithOAuth).not.toHaveBeenCalled();
+  });
+
+  it("offers the redirect when Google's script never answers", () => {
+    vi.useFakeTimers();
+    try {
+      render(<AuthModal open onOpenChange={vi.fn()} />);
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(ourGoogleButton()).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("trades Google's token for a session, with the matching nonce", async () => {
     stubGoogleScript();
     const onOpenChange = vi.fn();
@@ -102,7 +123,7 @@ describe("AuthModal — Google sign-in", () => {
     render(<AuthModal open onOpenChange={vi.fn()} />);
     const script = document.querySelector('script[src*="gsi/client"]')!;
     fireEvent.error(script);
-    await waitFor(() => expect(console.warn).toHaveBeenCalled());
+    await waitFor(() => expect(ourGoogleButton()).toBeEnabled());
 
     fireEvent.click(ourGoogleButton()!);
     await waitFor(() =>

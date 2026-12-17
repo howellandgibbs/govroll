@@ -10,8 +10,6 @@
  * headed for the protocol's 50,000-URL cap.
  */
 
-export const SITE_URL = "https://www.govroll.com";
-
 /**
  * URLs per child sitemap. Keeps each response well under both the 50,000-URL
  * protocol cap and Vercel's ~4.5 MB function response limit (~150 bytes per

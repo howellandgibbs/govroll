@@ -1,8 +1,9 @@
 name: Sign-in check
 
 # Opens www.govroll.com in a browser, clicks "Continue with Google" and checks
-# that Google's sign-in page opens (e2e/google-sign-in.spec.ts). It never signs
-# in, so it needs no account and no secrets.
+# that Google's sign-in page opens, and that the pages people return through
+# send them back to the site (e2e/google-sign-in.spec.ts). It never signs in,
+# so it needs no account and no secrets.
 #
 # Daily, because Google can change its button with no deploy on our side: that
 # broke sign-in in Dec 2026. Also after each deploy, to catch our own mistakes.
@@ -27,7 +28,7 @@ concurrency:
 
 jobs:
   google:
-    name: Google sign-in opens
+    name: Google sign-in opens and returns
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     # Pinned for the same reason as e2e.yml: Playwright 1.59 can't install
     # Chromium on ubuntu 26.04.
@@ -42,7 +43,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Install Chromium
         run: npx playwright install --with-deps --only-shell chromium
-      - name: Click Continue with Google
+      - name: Check sign-in
         env:
           PLAYWRIGHT_BASE_URL: https://www.govroll.com
         run: npx playwright test e2e/google-sign-in.spec.ts
