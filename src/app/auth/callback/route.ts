@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { redirect } from "next/navigation";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { resolveUsername } from "@/lib/citizen-id";
 import { safeNextPath } from "@/lib/safe-redirect";
@@ -8,9 +8,12 @@ import { safeNextPath } from "@/lib/safe-redirect";
  * - Email confirmation (after sign up)
  * - Password reset (magic link from email)
  * - OAuth provider redirects (Google, GitHub)
+ *
+ * Redirects use a path, never `request.url`'s origin: on Cloud Run that is the
+ * container's own address (https://0.0.0.0:8080), which no browser can open.
  */
 export async function GET(request: Request) {
-  const { searchParams, origin } = new URL(request.url);
+  const { searchParams } = new URL(request.url);
   const code = searchParams.get("code");
   const next = safeNextPath(searchParams.get("next"));
 
@@ -22,7 +25,7 @@ export async function GET(request: Request) {
       // For password reset, redirect to the update password page
       const type = searchParams.get("type");
       if (type === "recovery") {
-        return NextResponse.redirect(`${origin}/auth/update-password`);
+        redirect("/auth/update-password");
       }
 
       // Ensure the user has a username (OAuth users won't have one set).
@@ -40,10 +43,10 @@ export async function GET(request: Request) {
         }
       }
 
-      return NextResponse.redirect(`${origin}${next}`);
+      redirect(next);
     }
   }
 
   // If code exchange fails, redirect to home with error
-  return NextResponse.redirect(`${origin}/?auth_error=true`);
+  redirect("/?auth_error=true");
 }

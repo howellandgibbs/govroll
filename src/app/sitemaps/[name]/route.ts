@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { billHref } from "@/lib/bills/url";
+import { SITE_URL } from "@/lib/site-url";
 import {
-  SITE_URL,
   SITEMAP_PAGE_SIZE,
   parseBillSitemapName,
   renderUrlSet,

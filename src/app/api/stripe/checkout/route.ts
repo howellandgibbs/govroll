@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getStripe } from "@/lib/stripe";
 import { checkNameL1 } from "@/lib/moderation/layer1";
+import { SITE_URL } from "@/lib/site-url";
 
 /**
  * POST /api/stripe/checkout
@@ -97,7 +98,10 @@ export async function POST(request: NextRequest) {
     }
 
     const stripe = getStripe();
-    const origin = request.nextUrl.origin;
+    // Stripe needs a full URL. On Cloud Run the request's own origin is the
+    // container's address (https://0.0.0.0:8080), so production uses ours.
+    const origin =
+      process.env.NODE_ENV === "production" ? SITE_URL : request.nextUrl.origin;
     const successUrl =
       body.successUrl ||
       `${origin}/support/thank-you?session_id={CHECKOUT_SESSION_ID}`;

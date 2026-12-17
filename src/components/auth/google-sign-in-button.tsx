@@ -38,6 +38,9 @@ const GIS_SCRIPT_SRC = "https://accounts.google.com/gsi/client";
 // The widest button Google will draw.
 const GOOGLE_BUTTON_MAX_WIDTH = 400;
 
+// Google's button normally takes under a second. Past this, offer the redirect.
+const LOAD_TIMEOUT_MS = 5_000;
+
 async function generateNonce(): Promise<{ raw: string; hashed: string }> {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const raw = btoa(String.fromCharCode(...bytes));
@@ -81,10 +84,12 @@ interface GoogleSignInButtonProps {
   /** Called with Google's ID token and the raw nonce it was minted for. */
   onCredential: (credential: string, rawNonce: string) => void;
   /**
-   * A button that signs in by redirect. Shown until Google's button is ready,
-   * and for good when it can't load (blocked script, no client ID).
+   * A button that signs in by redirect, for when Google's can't load (blocked
+   * script, no client ID). It also holds the space while Google's loads, and
+   * must be disabled then: people click within that second, and the redirect
+   * shows them our supabase.co address instead of govroll.com.
    */
-  fallback: React.ReactNode;
+  renderFallback: (loading: boolean) => React.ReactNode;
 }
 
 /**
@@ -98,10 +103,13 @@ interface GoogleSignInButtonProps {
  */
 export function GoogleSignInButton({
   onCredential,
-  fallback,
+  renderFallback,
 }: GoogleSignInButtonProps) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const [ready, setReady] = useState(false);
+  const [status, setStatus] = useState<"loading" | "ready" | "unavailable">(
+    () =>
+      process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ? "loading" : "unavailable",
+  );
   const handleCredential = useEffectEvent(onCredential);
 
   useEffect(() => {
@@ -110,13 +118,15 @@ export function GoogleSignInButton({
     if (!clientId || !host) return;
 
     let cancelled = false;
+    const timeout = setTimeout(() => setStatus("unavailable"), LOAD_TIMEOUT_MS);
 
     (async () => {
       try {
         await loadGisScript();
         const { raw, hashed } = await generateNonce();
+        if (cancelled) return;
         const gid = window.google?.accounts?.id;
-        if (cancelled || !gid) return;
+        if (!gid) throw new Error("Google Identity Services is missing");
 
         gid.initialize({
           client_id: clientId,
@@ -133,21 +143,25 @@ export function GoogleSignInButton({
           logo_alignment: "center",
           width: Math.min(host.offsetWidth, GOOGLE_BUTTON_MAX_WIDTH),
         });
-        setReady(true);
+        clearTimeout(timeout);
+        setStatus("ready");
       } catch (err) {
-        // The fallback button stays up, so sign-in still works.
+        if (cancelled) return;
+        clearTimeout(timeout);
+        setStatus("unavailable");
         console.warn("[auth] Google sign-in button unavailable:", err);
       }
     })();
 
     return () => {
       cancelled = true;
+      clearTimeout(timeout);
     };
   }, []);
 
   return (
     <div>
-      {!ready && fallback}
+      {status !== "ready" && renderFallback(status === "loading")}
       <div ref={hostRef} data-testid="google-button" />
     </div>
   );

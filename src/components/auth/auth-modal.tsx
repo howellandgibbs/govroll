@@ -237,17 +237,18 @@ export function AuthModal({ open, onOpenChange }: AuthModalProps) {
             <div className="mx-auto w-full max-w-[400px] space-y-2">
               <GoogleSignInButton
                 onCredential={handleGoogleCredential}
-                fallback={
+                renderFallback={(loading) => (
                   <Button
                     variant="outline"
                     className="w-full"
                     onClick={() => handleOAuth("google")}
+                    disabled={loading}
                     type="button"
                   >
                     <GoogleIcon />
                     Continue with Google
                   </Button>
-                }
+                )}
               />
               <Button
                 variant="outline"
