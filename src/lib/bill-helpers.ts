@@ -110,8 +110,54 @@ export function getBillTypeInfo(billType: string): BillTypeInfo {
   );
 }
 
+/** What it takes to know how a measure is adopted. The type alone can't say:
+ *  see isConstitutionalAmendment. */
+export interface Measure {
+  billType: string;
+  title: string;
+}
+
+/** An amendment's official title: "Proposing an amendment to the Constitution of
+ *  the United States to …". */
+const PROPOSES_AMENDMENT =
+  /\bpropos(?:e|ing)\b.*(?:\bamendments?\b.*\bconstitution\b|\bconstitutional amendments?\b)/i;
+
+/** The short title Congress.gov gives a few instead: "Every Vote Counts
+ *  Amendment". The capitals tell it from "Removing the deadline for the
+ *  ratification of the Equal Rights Amendment", which proposes nothing. */
+const AMENDMENT_NAME =
+  /^(?:(?:[A-Z]\S*|a|and|for|in|of|on|the|to) )+Amendment(?: of \d{4})?\.?$/;
+
+/**
+ * Whether a measure proposes an amendment to the Constitution. One needs
+ * two-thirds of the vote in each chamber, then 38 of the 50 states. The
+ * President has no part in it, and it never becomes a law (Article V).
+ *
+ * Congress numbers them with its other joint resolutions, so only the title
+ * tells them apart. No other type counts, whatever its title says: H.R. 37 of
+ * the 119th is a bill, and H.Res. 801 sets the terms for debating an amendment.
+ *
+ * Checked against the official titles and summaries of the 2,484 joint
+ * resolutions from 2003 to 2026. It misses two amendments, S.J.Res. 30
+ * ("Marriage resolution") and 35 ("to repeal the seventeenth article of
+ * amendment") of the 108th, and takes nothing else for one.
+ */
+export function isConstitutionalAmendment({
+  billType,
+  title,
+}: Measure): boolean {
+  return (
+    billType.endsWith("joint_resolution") &&
+    (PROPOSES_AMENDMENT.test(title) || AMENDMENT_NAME.test(title))
+  );
+}
+
 /** What to call a measure mid-sentence: "This bill has …". */
-function measureNoun(billType: string): string {
+function measureNoun(measure: Measure): string {
+  if (isConstitutionalAmendment(measure)) {
+    return "proposed constitutional amendment";
+  }
+  const { billType } = measure;
   if (billType.endsWith("joint_resolution")) return "joint resolution";
   if (billType.endsWith("concurrent_resolution"))
     return "concurrent resolution";
@@ -345,9 +391,10 @@ function markSteps(
 }
 
 export function getJourneySteps(
-  billType: string,
+  measure: Measure,
   currentStatus: string,
 ): JourneyStep[] {
+  const { billType } = measure;
   const origin = getOriginChamber(billType);
   const position = getStatusPosition(currentStatus, billType);
 
@@ -370,7 +417,8 @@ export function getJourneySteps(
   }
 
   // Bills and joint resolutions — the six-stop route (Roll Call §8):
-  // a bill is a route with fixed stops and a terminus.
+  // a bill is a route with fixed stops and a terminus. A constitutional
+  // amendment has five, with the states where a bill has the President.
   const other = getOtherChamber(billType);
   const steps = [
     { label: "Introduced", description: `Filed in the ${origin}` },
@@ -380,14 +428,23 @@ export function getJourneySteps(
     },
     { label: `Passed ${origin}`, description: `Approved by the ${origin}` },
     { label: `Passed ${other}`, description: `Approved by the ${other}` },
-    ...presidentialStops(currentStatus),
+    ...(isConstitutionalAmendment(measure)
+      ? [RATIFICATION]
+      : presidentialStops(currentStatus)),
   ];
 
   return markSteps(steps, getBillStatusPosition(currentStatus, billType));
 }
 
-/** The last two stops. Three laws of the 119th Congress were never signed, so
- *  "Presidential signature" can't be a cleared stop on every law's route. */
+/** Where an amendment's route ends. The 38th state's ratification is what makes
+ *  it part of the Constitution, so nothing comes after. */
+export const RATIFICATION = {
+  label: "Ratification by 38 states",
+  description: "It becomes part of the Constitution if 38 of the 50 ratify it",
+};
+
+/** A bill's last two stops. Three laws of the 119th Congress were never signed,
+ *  so "Presidential signature" can't be a cleared stop on every law's route. */
 function presidentialStops(
   currentStatus: string,
 ): Omit<JourneyStep, "status">[] {
@@ -439,12 +496,23 @@ export interface StatusFacts {
   setAside?: "tabled" | "postponed";
 }
 
+interface StatusExplanation {
+  headline: string;
+  detail: string;
+}
+
 export function getStatusExplanation(
-  billType: string,
+  measure: Measure,
   currentStatus: string,
   facts: StatusFacts = {},
-): { headline: string; detail: string } {
-  const noun = measureNoun(billType);
+): StatusExplanation {
+  const special =
+    isConstitutionalAmendment(measure) &&
+    explainAmendment(measure, currentStatus, facts);
+  if (special) return special;
+
+  const { billType } = measure;
+  const noun = measureNoun(measure);
   const origin = getOriginChamber(billType);
   const other = getOtherChamber(billType);
 
@@ -490,12 +558,7 @@ export function getStatusExplanation(
     };
   }
 
-  // `conference_*` is GovTrack's name for a bill both chambers have agreed to
-  // after a conference. Only rows imported before Oct 2026 carry it.
-  if (
-    currentStatus === "passed_bill" ||
-    currentStatus.startsWith("conference_")
-  ) {
+  if (hasPassedCongress(currentStatus)) {
     return {
       headline: "Passed Congress",
       detail: `This ${noun} has passed both the ${origin} and the ${other}. ${nextWithPresident(facts)}`,
@@ -620,9 +683,10 @@ export function getStatusExplanation(
     const chamber =
       currentStatus === "fail_originating_house" ? "House" : "Senate";
     if (facts.setAside) {
+      const itself = isConstitutionalAmendment(measure) ? "amendment" : noun;
       return {
         headline: `${facts.setAside === "tabled" ? "Tabled" : "Set Aside"} in the ${chamber}`,
-        detail: `The ${chamber} set this ${noun} aside without a vote on the ${noun} itself, which ends it.`,
+        detail: `The ${chamber} set this ${noun} aside without a vote on the ${itself} itself, which ends it.`,
       };
     }
     return {
@@ -664,6 +728,64 @@ export function getStatusExplanation(
       .replace(/\b\w/g, (c) => c.toUpperCase()),
     detail: `This ${noun} is currently in the legislative process.`,
   };
+}
+
+/**
+ * Where a proposed constitutional amendment stands, in the states where what's
+ * true of a bill isn't true of it. Null in the rest.
+ */
+function explainAmendment(
+  measure: Measure,
+  currentStatus: string,
+  facts: StatusFacts,
+): StatusExplanation | null {
+  const noun = measureNoun(measure);
+  const origin = getOriginChamber(measure.billType);
+  const other = getOtherChamber(measure.billType);
+
+  if (currentStatus === "introduced" && !facts.ended) {
+    return {
+      headline: `Introduced in the ${origin}`,
+      detail: `This ${noun} has been filed and is working its way through Congress. It will need two-thirds of the vote in both the ${origin} and the ${other}, then ratification by 38 of the 50 states, to become part of the Constitution. It doesn't go to the President.`,
+    };
+  }
+
+  // The end of the Congress that passed it changes nothing. The 27th Amendment
+  // was with the states for 202 years.
+  if (hasPassedCongress(currentStatus)) {
+    return {
+      headline: "Passed Congress",
+      detail: `This ${noun} has passed both the ${origin} and the ${other}. It goes to the states, not the President, and becomes part of the Constitution if 38 of the 50 ratify it. We don't track how many have.`,
+    };
+  }
+
+  // A lost vote. Many of these got a majority, so they weren't voted down, and
+  // no other kind of vote would have asked for less than two-thirds.
+  if (currentStatus === "prov_kill_suspensionfailed") {
+    return {
+      headline: "House Vote Fell Short",
+      detail: `The House voted on this ${noun}, and it fell short of the two-thirds it needed. ${facts.ended ? "It didn't pass before that Congress ended." : "The House could vote on it again, but it would need two-thirds then too."}`,
+    };
+  }
+  if (currentStatus.startsWith("fail_") && !facts.setAside) {
+    const inHouse = currentStatus.endsWith("_house");
+    const chamber = inHouse ? "House" : "Senate";
+    return {
+      headline: `${chamber} Vote Fell Short`,
+      detail: currentStatus.startsWith("fail_second_")
+        ? `The ${inHouse ? "Senate" : "House"} passed this ${noun}, but the vote in the ${chamber} fell short of the two-thirds it needed.`
+        : `The ${chamber} voted on this ${noun}, and it fell short of the two-thirds it needed.`,
+    };
+  }
+
+  return null;
+}
+
+/** Whether both chambers have agreed on it. `conference_*` is GovTrack's name
+ *  for a bill they agreed to after a conference. Only rows imported before Oct
+ *  2026 carry it. */
+export function hasPassedCongress(status: string): boolean {
+  return status === "passed_bill" || status.startsWith("conference_");
 }
 
 /** What happens to a bill once both chambers have agreed on it. */

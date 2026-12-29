@@ -9,10 +9,14 @@ import {
 import {
   getJourneySteps,
   getStatusExplanation,
+  hasPassedCongress,
   isConcurrentResolution,
+  isConstitutionalAmendment,
   isSimpleResolution,
   lastDayToSign,
+  RATIFICATION,
   type JourneyStep,
+  type Measure,
   type StatusFacts,
 } from "./bill-helpers";
 import { easternDay } from "./eastern-day";
@@ -59,8 +63,7 @@ interface StoredVersion {
  * is right even while its stored status waits for the job to catch up.
  */
 export function getBillStage(
-  bill: {
-    billType: string;
+  bill: Measure & {
     currentStatus: string;
     congressNumber: number | null;
     latestActionDate: Date | null;
@@ -72,11 +75,13 @@ export function getBillStage(
   const { billType } = bill;
   const { history, corrected } = checkStoredStatus(bill, actions);
   const status = corrected ?? bill.currentStatus;
-  const endedOn = stoppedByCongressEnd(status, bill.congressNumber, now);
+  const endedOn = awaitsStates(bill, status)
+    ? null
+    : stoppedByCongressEnd(status, bill.congressNumber, now);
   const presentedOn =
     history.events.filter((e) => e.kind === "presented").at(-1)?.date ?? null;
   const overdue =
-    awaitsPresident(status) &&
+    awaitsPresident(bill, status) &&
     presentedOn !== null &&
     easternDay(now) > lastDayToSign(presentedOn);
 
@@ -85,13 +90,13 @@ export function getBillStage(
     endedOn,
     steps: explainedBy(billType, status, history.events)
       ? [
-          ...pastStops(billType, status, history.events, versions),
+          ...pastStops(bill, status, history.events, versions),
           ...(endedOn
             ? congressEnded(status, endedOn)
-            : nextStops(billType, status, history.events, overdue)),
+            : nextStops(bill, status, history.events, overdue)),
         ]
-      : undatedSteps(billType, status, endedOn),
-    explanation: getStatusExplanation(billType, status, {
+      : undatedSteps(bill, status, endedOn),
+    explanation: getStatusExplanation(bill, status, {
       ...statusFacts(status, history.events, endedOn),
       presentedOn: actions.length > 0 ? presentedOn : undefined,
       overdue,
@@ -110,7 +115,7 @@ export type RouteDot = "cleared" | "current" | "ahead" | "dead";
  * and the rest are dead.
  */
 export function routeDots(
-  billType: string,
+  measure: Measure,
   { status, steps, endedOn }: Omit<BillStage, "explanation">,
 ): RouteDot[] {
   const made = steps.filter((s) => s.status === "completed");
@@ -122,7 +127,7 @@ export function routeDots(
     if (made.some((s) => s.label === REPORTED)) status = "reported";
   }
 
-  const route = getJourneySteps(billType, status);
+  const route = getJourneySteps(measure, status);
   const stopped = endedOn !== null || route.some((s) => s.status === "failed");
   return route.map((stop, i) => {
     const last = i === route.length - 1;
@@ -132,7 +137,7 @@ export function routeDots(
       case "current":
         if (!stopped) return "current";
         // The President's desk and the last stop take more than getting there.
-        return last || awaitsPresident(status) ? "dead" : "cleared";
+        return last || awaitsPresident(measure, status) ? "dead" : "cleared";
       case "failed":
         // Both chambers had passed it before one turned down the changes.
         return status === "prov_kill_pingpongfail" && !last
@@ -152,17 +157,20 @@ export function routeDots(
  * has corrected that status, or the bill's Congress has ended since, it would
  * argue with the timeline. So would one that calls a law dead, from before we
  * knew the bill had become one, or one that says a measure a chamber voted down
- * may still move, or died only when its Congress ended.
+ * may still move, or died only when its Congress ended. An amendment that's with
+ * the states isn't waiting for Congress, so its silence says nothing.
  */
 export function momentumToShow(
-  bill: {
+  bill: Measure & {
     currentStatus: string;
     momentumTier: string | null;
     deathReason: string | null;
   },
   { status, endedOn }: Pick<BillStage, "status" | "endedOn">,
 ): { tier: MomentumTier | null; deathReason: DeathReason } {
-  if (status.startsWith("fail_")) return { tier: null, deathReason: null };
+  if (status.startsWith("fail_") || awaitsStates(bill, status)) {
+    return { tier: null, deathReason: null };
+  }
   if (endedOn) return { tier: "DEAD", deathReason: deathAtCongressEnd(status) };
   if (status.startsWith("enacted_") || status !== bill.currentStatus) {
     return { tier: null, deathReason: null };
@@ -174,8 +182,14 @@ export function momentumToShow(
 }
 
 /** Both chambers have agreed on it, and it isn't law yet. */
-function awaitsPresident(status: string): boolean {
-  return status === "passed_bill" || status.startsWith("conference_");
+function awaitsPresident(measure: Measure, status: string): boolean {
+  return hasPassedCongress(status) && !isConstitutionalAmendment(measure);
+}
+
+/** Both chambers have proposed it to the states, whose time to ratify it doesn't
+ *  end with the Congress. */
+function awaitsStates(measure: Measure, status: string): boolean {
+  return hasPassedCongress(status) && isConstitutionalAmendment(measure);
 }
 
 /** False when the log is missing whatever put the bill at this status, as for
@@ -258,18 +272,34 @@ const FAILED_STOP: Record<FailureKind, (c: Chamber) => [string, string]> = {
   cloture: () => ["Blocked in Senate", "The vote to end debate fell short"],
 };
 
+function failedStop(
+  measure: Measure,
+  how: FailureKind,
+  chamber: Chamber,
+): [string, string] {
+  // An amendment needs two-thirds in any vote on it. Many that lost got a
+  // majority, so they weren't voted down.
+  if (
+    isConstitutionalAmendment(measure) &&
+    (how === "vote" || how === "suspension")
+  ) {
+    return [`${chamber} vote fell short`, "It needed two-thirds of the vote"];
+  }
+  return FAILED_STOP[how](chamber);
+}
+
 function pastStops(
-  billType: string,
+  measure: Measure,
   status: string,
   events: readonly BillEvent[],
   versions: readonly StoredVersion[],
 ): JourneyStep[] {
-  const origin = originChamber(billType);
+  const origin = originChamber(measure.billType);
   const setback = setbackFor(status, events);
   const stops: Stop[] = [];
 
   for (const event of events) {
-    const words = stopWords(event, origin, events, setback);
+    const words = stopWords(measure, event, events, setback);
     if (words) {
       stops.push({ event, label: words[0], description: words[1] });
     }
@@ -289,7 +319,7 @@ function pastStops(
   // A defeat GovTrack recorded that the log doesn't describe.
   if (isDefeat(status) && !setback) {
     steps.push({
-      label: getStatusExplanation(billType, status).headline,
+      label: getStatusExplanation(measure, status).headline,
       description: "",
       status: "failed",
     });
@@ -300,11 +330,12 @@ function pastStops(
 /** A stop's label and description, or null for an event that isn't one: a
  *  defeat the bill got past, or a step a later one makes redundant. */
 function stopWords(
+  measure: Measure,
   e: BillEvent,
-  origin: Chamber,
   events: readonly BillEvent[],
   setback: BillEvent | null,
 ): [string, string] | null {
+  const origin = originChamber(measure.billType);
   const has = (kind: BillEvent["kind"]) => events.some((x) => x.kind === kind);
   switch (e.kind) {
     case "introduced":
@@ -324,7 +355,7 @@ function stopWords(
           ]
         : [`Passed ${e.chamber}`, `Approved by the ${e.chamber}`];
     case "failed":
-      return e === setback ? FAILED_STOP[e.how](e.chamber) : null;
+      return e === setback ? failedStop(measure, e.how, e.chamber) : null;
     case "unblocked":
       return null;
     case "accepted":
@@ -454,13 +485,14 @@ function attachChangeSummaries(
 // ─── What comes next ────────────────────────────────────────────────
 
 function nextStops(
-  billType: string,
+  measure: Measure,
   status: string,
   events: readonly BillEvent[],
   overdue: boolean,
 ): JourneyStep[] {
+  const { billType } = measure;
   const origin = originChamber(billType);
-  const next = currentStop(billType, status, events, overdue);
+  const next = currentStop(measure, status, events, overdue);
   if (!next) return [];
 
   const steps: JourneyStep[] = [
@@ -472,6 +504,10 @@ function nextStops(
       description: `Adopted by the ${origin}`,
       status: "upcoming",
     });
+  } else if (isConstitutionalAmendment(measure)) {
+    if (!awaitsStates(measure, status)) {
+      steps.push({ ...RATIFICATION, status: "upcoming" });
+    }
   } else if (!isConcurrentResolution(billType) && !overdue) {
     steps.push({
       label: "Become Law",
@@ -484,18 +520,24 @@ function nextStops(
 
 /** What the bill is waiting for, or null if it isn't waiting. */
 function currentStop(
-  billType: string,
+  measure: Measure,
   status: string,
   events: readonly BillEvent[],
   overdue: boolean,
 ): [string, string] | null {
-  const origin = originChamber(billType);
+  const origin = originChamber(measure.billType);
+  const bar = isConstitutionalAmendment(measure)
+    ? ", where it needs two-thirds"
+    : "";
   if (status === "introduced" || status === "reported") {
-    return [`${origin} vote`, `Awaiting a vote in the ${origin}`];
+    return [`${origin} vote`, `Awaiting a vote in the ${origin}${bar}`];
   }
   if (status.startsWith("pass_over_")) {
     const chamber = status === "pass_over_house" ? "Senate" : "House";
-    return [`${chamber} consideration`, `Being considered by the ${chamber}`];
+    return [
+      `${chamber} consideration`,
+      `Being considered by the ${chamber}${bar}`,
+    ];
   }
   if (status.startsWith("pass_back_")) {
     if (openConference(events)) {
@@ -507,7 +549,10 @@ function currentStop(
       `The ${otherChamber(last)} must vote on the ${last}'s amended version`,
     ];
   }
-  if (awaitsPresident(status)) {
+  if (awaitsStates(measure, status)) {
+    return [RATIFICATION.label, RATIFICATION.description];
+  }
+  if (awaitsPresident(measure, status)) {
     if (overdue) {
       return [
         "President's decision",
@@ -540,15 +585,15 @@ function congressEnded(status: string, endedOn: Date): JourneyStep[] {
 
 /** The fixed route, without dates, for a bill whose log we don't have. */
 function undatedSteps(
-  billType: string,
+  measure: Measure,
   status: string,
   endedOn: Date | null,
 ): JourneyStep[] {
-  const steps = getJourneySteps(billType, status);
+  const steps = getJourneySteps(measure, status);
   if (!endedOn || isDefeat(status)) return steps;
   // The gold node marks the last stop cleared, except at the President's desk,
   // which is where the bill stopped.
-  const waiting = awaitsPresident(status);
+  const waiting = awaitsPresident(measure, status);
   return [
     ...steps
       .filter(

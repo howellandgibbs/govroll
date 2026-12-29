@@ -105,6 +105,25 @@ describe("what the AI is told about a bill", () => {
     expect(prompt).toContain("Current status: Tabled in the House.");
   });
 
+  it("sends a constitutional amendment to the states, not the President", async () => {
+    // H.J.Res. 222 of the 119th.
+    const { id } = await seedBill({
+      billType: "house_joint_resolution",
+      title:
+        "Proposing an amendment to the Constitution of the United States to prohibit any person who has citizenship of a country other than the United States from serving as a Representative or Senator in Congress.",
+      currentStatus: "introduced",
+    });
+
+    const prompt = await promptFor(id);
+    expect(prompt).toContain(
+      "Current status: Introduced in the House. This proposed constitutional amendment has been filed",
+    );
+    expect(prompt).toContain(
+      "then ratification by 38 of the 50 states, to become part of the Constitution. It doesn't go to the President.",
+    );
+    expect(prompt).not.toContain("signed by the President");
+  });
+
   it("gives cosponsors the right titles, and only the newest actions", async () => {
     const { id } = await seedBill({ billType: "senate_bill" });
     for (const [lastName, chamber] of [

@@ -70,6 +70,7 @@ export async function POST(request: NextRequest) {
       select: {
         id: true,
         billType: true,
+        title: true,
         currentStatus: true,
         congressNumber: true,
         latestActionDate: true,

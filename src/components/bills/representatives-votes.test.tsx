@@ -361,6 +361,25 @@ describe("what each chamber did", () => {
       },
       "The House voted on this bill and it didn’t pass, 211-213.",
     ],
+    // H.J.Res. 139 of the 119th, and H.J.Res. 88 of the 109th.
+    [
+      {
+        amendment: true,
+        rejectionReason: "suspension",
+        how: "recorded",
+        count: { yeas: 211, nays: 207 },
+      },
+      "it didn’t pass, 211-207. A proposed constitutional amendment needs two-thirds of the vote. The House could vote on it again, but it would need two-thirds then too.",
+    ],
+    [
+      {
+        amendment: true,
+        rejectionReason: "passage",
+        how: "recorded",
+        count: { yeas: 236, nays: 187 },
+      },
+      "it didn’t pass, 236-187. A proposed constitutional amendment needs two-thirds of the vote.",
+    ],
     [
       { rejectionReason: "changes", how: "recorded" },
       "The House voted on the Senate’s version of this bill and didn’t agree to it.",
@@ -385,6 +404,24 @@ describe("what each chamber did", () => {
       expect(text).toContain(says);
     },
   );
+
+  it("doesn't offer an amendment another vote once the Congress is over", async () => {
+    const text = await show({
+      representatives: [rep()],
+      chamberPassage: [
+        passage({
+          amendment: true,
+          status: "rejected",
+          rejectionReason: "suspension",
+          how: "recorded",
+          count: { yeas: 211, nays: 207 },
+          ended: true,
+        }),
+      ],
+    });
+    expect(text).toContain("needs two-thirds of the vote.");
+    expect(text).not.toMatch(/again|usual way/);
+  });
 
   it("doesn't suggest a vote is coming once the Congress is over", async () => {
     const pending = { status: "pending", passageRollCallCount: 0 } as const;

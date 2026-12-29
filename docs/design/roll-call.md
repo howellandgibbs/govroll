@@ -94,7 +94,9 @@ never on a topic colour, photo, maya, or flame. The old `★` stars,
 ## The route (bill progress)
 
 Six stops: Introduced → Committee → Passed House → Passed Senate → Signature
-→ Law (Senate bills mirror chambers; count stays six). Node states:
+→ Law (Senate bills mirror chambers; count stays six). A proposed
+constitutional amendment has five: after both chambers comes ratification by
+38 states, with no signature and no law. Node states:
 
 - **Cleared** — solid sapphire, sapphire track behind it, date shown
 - **Current** — solid gold, enlarged; exactly one per route; sits on the
@@ -102,7 +104,7 @@ Six stops: Introduced → Committee → Passed House → Passed Senate → Signa
 - **Ahead** — hollow (hollow-colour stroke), hairline track; not a prediction
 - **Dead** — hollow at 45% opacity; the route ended here
 
-Row scale: six 8px dots, same grammar, no labels. The track never bends,
+Row scale: an 8px dot per stop, same grammar, no labels. The track never bends,
 branches, animates, or runs vertically except < 640px. Track is always
 sapphire, never topic-coloured.
 

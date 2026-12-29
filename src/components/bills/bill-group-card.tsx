@@ -177,10 +177,7 @@ export function BillGroupCard({
               <span className="text-ink-muted text-[10px] font-semibold tracking-[0.14em] uppercase">
                 {stage}
               </span>
-              <MiniRoute
-                billType={lead.billType}
-                currentStatus={lead.currentStatus}
-              />
+              <MiniRoute bill={lead} />
             </span>
           </div>
         </div>

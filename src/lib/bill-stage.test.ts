@@ -5,6 +5,7 @@ type Action = Parameters<typeof getBillStage>[1][number];
 type Version = Parameters<typeof getBillStage>[2][number];
 
 const NOW = new Date("2026-12-28T19:00:00Z");
+const TITLE = "To amend title 5, United States Code.";
 
 /** The stage of a bill whose actions we're up to date with. */
 function stage(
@@ -12,14 +13,21 @@ function stage(
   currentStatus: string,
   actions: Action[],
   {
+    title = TITLE,
     versions = [],
     now = NOW,
     congress = 119,
-  }: { versions?: Version[]; now?: Date; congress?: number } = {},
+  }: {
+    title?: string;
+    versions?: Version[];
+    now?: Date;
+    congress?: number;
+  } = {},
 ) {
   return getBillStage(
     {
       billType,
+      title,
       currentStatus,
       congressNumber: congress,
       latestActionDate: null,
@@ -486,7 +494,242 @@ describe("getBillStage — when the Congress ends", () => {
   });
 });
 
+describe("getBillStage — proposed constitutional amendments", () => {
+  const title =
+    "Proposing an amendment to the Constitution of the United States requiring a balanced budget for the Federal Government.";
+  // H.J.Res. 139 of the 119th.
+  const FILED: [string, string, string, string?][] = [
+    ["2026-01-09", "IntroReferral", "Introduced in House"],
+    [
+      "2026-01-09",
+      "IntroReferral",
+      "Referred to the House Committee on the Judiciary.",
+      "House",
+    ],
+  ];
+  const REPORTED: [string, string, string, string?][] = [
+    [
+      "2026-02-25",
+      "Committee",
+      "Reported by the Committee on Judiciary. H. Rept. 119-520.",
+      "House",
+    ],
+    [
+      "2026-02-25",
+      "Calendars",
+      "Placed on the House Calendar, Calendar No. 63.",
+      "House",
+    ],
+  ];
+  const LOST: [string, string, string, string?] = [
+    "2026-03-18",
+    "Floor",
+    "On motion to suspend the rules and pass the resolution Failed by the Yeas and Nays: (2/3 required): 211 - 207 (Roll no. 95).",
+    "House",
+  ];
+  // The House's words are from H.J.Res. 4 of the 108th. The Senate's vote is made
+  // up: both chambers last passed an amendment in 1978.
+  const PASSED_HOUSE_BY_TWO_THIRDS: [string, string, string, string?] = [
+    "2026-03-18",
+    "Floor",
+    "Passed/agreed to in House: On passage Passed by the Yeas and Nays: (2/3 required): 300 - 125 (Roll no. 234).",
+  ];
+  const PASSED_SENATE: [string, string, string, string?] = [
+    "2026-12-20",
+    "Floor",
+    "Passed Senate without amendment by Yea-Nay Vote. 67 - 33. Record Vote Number: 700.",
+    "Senate",
+  ];
+  const at = (
+    list: [string, string, string, string?][],
+    currentStatus: string,
+    options: Parameters<typeof stage>[3] = {},
+  ) =>
+    stage("house_joint_resolution", currentStatus, rows(list), {
+      title,
+      ...options,
+    });
+  const afterwards = new Date("2027-01-04T18:00:00Z");
+
+  it("leads to the states, by a vote of two-thirds in each chamber", () => {
+    const filed = at(FILED, "introduced");
+    expect(stops(filed)).toEqual([
+      "Introduced in House, completed, 2026-01-09",
+      "House vote, current",
+      "Ratification by 38 states, upcoming",
+    ]);
+    expect(filed.steps[1].description).toBe(
+      "Awaiting a vote in the House, where it needs two-thirds",
+    );
+    expect(filed.steps[2].description).toBe(
+      "It becomes part of the Constitution if 38 of the 50 ratify it",
+    );
+
+    expect(stops(at([...FILED, ...REPORTED], "introduced"))).toEqual([
+      "Introduced in House, completed, 2026-01-09",
+      "Reported by Committee, completed, 2026-02-25",
+      "House vote, current",
+      "Ratification by 38 states, upcoming",
+    ]);
+
+    const over = at([...FILED, PASSED_HOUSE_BY_TWO_THIRDS], "pass_over_house");
+    expect(stops(over)).toEqual([
+      "Introduced in House, completed, 2026-01-09",
+      "Passed House, completed, 2026-03-18",
+      "Senate consideration, current",
+      "Ratification by 38 states, upcoming",
+    ]);
+    expect(over.steps[2].description).toBe(
+      "Being considered by the Senate, where it needs two-thirds",
+    );
+  });
+
+  it("is with the states once both chambers have passed it", () => {
+    const list = [...FILED, PASSED_HOUSE_BY_TWO_THIRDS, PASSED_SENATE];
+    // The states' time to ratify it doesn't end with the Congress.
+    for (const now of [NOW, afterwards, new Date("2031-06-01T00:00:00Z")]) {
+      const passed = at(list, "introduced", { now });
+      expect(passed.status).toBe("passed_bill");
+      expect(passed.endedOn).toBeNull();
+      expect(stops(passed)).toEqual([
+        "Introduced in House, completed, 2026-01-09",
+        "Passed House, completed, 2026-03-18",
+        "Passed Senate, completed, 2026-12-20",
+        "Ratification by 38 states, current",
+      ]);
+      expect(passed.explanation.detail).toContain(
+        "It goes to the states, not the President",
+      );
+    }
+    expect(
+      routeDots(
+        { billType: "house_joint_resolution", title },
+        at(list, "introduced", { now: afterwards }),
+      ),
+    ).toEqual(["cleared", "cleared", "cleared", "cleared", "current"]);
+    // Without its log, the route says the same.
+    expect(stops(at([], "passed_bill", { now: afterwards }))).toEqual([
+      "Introduced, completed",
+      "Reported by Committee, completed",
+      "Passed House, completed",
+      "Passed Senate, completed",
+      "Ratification by 38 states, current",
+    ]);
+  });
+
+  it("fell short of two-thirds, in either chamber and any kind of vote", () => {
+    const lost = at([...FILED, ...REPORTED, LOST], "introduced");
+    expect(stops(lost)).toEqual([
+      "Introduced in House, completed, 2026-01-09",
+      "Reported by Committee, completed, 2026-02-25",
+      "House vote fell short, failed, 2026-03-18",
+    ]);
+    expect(lost.steps[2].description).toBe("It needed two-thirds of the vote");
+    expect(lost.explanation.detail).toMatch(
+      /The House could vote on it again, but it would need two-thirds then too\.$/,
+    );
+
+    // H.J.Res. 88 of the 109th, which got a majority.
+    const regular = stage(
+      "house_joint_resolution",
+      "introduced",
+      rows([
+        ["2006-06-06", "IntroReferral", "Introduced in House"],
+        [
+          "2006-07-18",
+          "Floor",
+          "On passage Failed by the Yeas and Nays: (2/3 required): 236 - 187, 1 Present (Roll no. 378). (text: CR H5297)",
+          "House",
+        ],
+      ]),
+      { title: "Marriage Protection Amendment", congress: 109 },
+    );
+    expect(stops(regular).at(-1)).toBe(
+      "House vote fell short, failed, 2006-07-18",
+    );
+
+    // S.J.Res. 12 of the 109th, one vote short.
+    const senate = stage(
+      "senate_joint_resolution",
+      "introduced",
+      rows([
+        ["2005-04-14", "IntroReferral", "Introduced in Senate"],
+        [
+          "2006-06-27",
+          "Floor",
+          "Failed of passage in Senate by Yea-Nay Vote. 66 - 34. Record Vote Number: 189.",
+          "Senate",
+        ],
+      ]),
+      { title, congress: 109 },
+    );
+    expect(stops(senate).at(-1)).toBe(
+      "Senate vote fell short, failed, 2006-06-27",
+    );
+    expect(senate.explanation.headline).toBe("Senate Vote Fell Short");
+  });
+
+  it("can be blocked before its vote, as a bill can", () => {
+    // S.J.Res. 1 of the 109th.
+    const blocked = stage(
+      "senate_joint_resolution",
+      "introduced",
+      rows([
+        ["2005-01-24", "IntroReferral", "Introduced in Senate"],
+        [
+          "2006-06-07",
+          "Floor",
+          "Cloture on the motion to proceed not invoked in Senate by Yea-Nay Vote. 49 - 48. Record Vote Number: 163.",
+          "Senate",
+        ],
+      ]),
+      { title: "Marriage Protection Amendment", congress: 109 },
+    );
+    expect(stops(blocked).at(-1)).toBe("Blocked in Senate, failed, 2006-06-07");
+  });
+
+  it("ends with its Congress until both chambers have passed it", () => {
+    expect(stops(at(FILED, "introduced", { now: afterwards }))).toEqual([
+      "Introduced in House, completed, 2026-01-09",
+      "Congress ended, failed, 2027-01-03",
+    ]);
+    const over = at([...FILED, PASSED_HOUSE_BY_TWO_THIRDS], "introduced", {
+      now: afterwards,
+    });
+    expect(stops(over).at(-1)).toBe("Congress ended, failed, 2027-01-03");
+    expect(over.explanation.detail).toBe(
+      "The House passed this proposed constitutional amendment, but the Senate didn't before that Congress ended.",
+    );
+  });
+
+  it("changes nothing for an ordinary joint resolution", () => {
+    const disapproval = {
+      title:
+        "Providing for congressional disapproval under chapter 8 of title 5, United States Code, of the rule submitted by the Environmental Protection Agency.",
+    };
+    const filed = at(FILED, "introduced", disapproval);
+    expect(stops(filed)).toEqual([
+      "Introduced in House, completed, 2026-01-09",
+      "House vote, current",
+      "Become Law, upcoming",
+    ]);
+    expect(filed.steps[1].description).toBe("Awaiting a vote in the House");
+    expect(filed.explanation.detail).toBe(
+      "This joint resolution has been filed and is working its way through Congress. It will need to pass both the House and the Senate, then be signed by the President to become law.",
+    );
+
+    const lost = at([...FILED, LOST], "introduced", disapproval);
+    expect(stops(lost).at(-1)).toBe(
+      "Fast-track vote failed, failed, 2026-03-18",
+    );
+    expect(lost.explanation.detail).toMatch(
+      /It could still be brought up under normal procedures\.$/,
+    );
+  });
+});
+
 describe("momentumToShow", () => {
+  const bill = { billType: "house_bill", title: TITLE };
   const dead = { momentumTier: "DEAD", deathReason: "CONGRESS_ENDED" };
 
   it("never calls a law dead", () => {
@@ -494,7 +737,7 @@ describe("momentumToShow", () => {
     // stored as introduced.
     expect(
       momentumToShow(
-        { currentStatus: "enacted_signed", ...dead },
+        { ...bill, currentStatus: "enacted_signed", ...dead },
         { status: "enacted_signed", endedOn: null },
       ),
     ).toEqual({ tier: null, deathReason: null });
@@ -504,6 +747,7 @@ describe("momentumToShow", () => {
     expect(
       momentumToShow(
         {
+          ...bill,
           currentStatus: "introduced",
           momentumTier: "DORMANT",
           deathReason: null,
@@ -518,13 +762,13 @@ describe("momentumToShow", () => {
     const live = { momentumTier: "ADVANCING", deathReason: null };
     expect(
       momentumToShow(
-        { currentStatus: "pass_over_house", ...live },
+        { ...bill, currentStatus: "pass_over_house", ...live },
         { status: "pass_over_house", endedOn },
       ),
     ).toEqual({ tier: "DEAD", deathReason: "CONGRESS_ENDED" });
     expect(
       momentumToShow(
-        { currentStatus: "vetoed_pocket", ...live },
+        { ...bill, currentStatus: "vetoed_pocket", ...live },
         { status: "vetoed_pocket", endedOn },
       ),
     ).toEqual({ tier: "DEAD", deathReason: "VETOED" });
@@ -538,7 +782,7 @@ describe("momentumToShow", () => {
       for (const momentumTier of ["ACTIVE", "STALLED", "DEAD"]) {
         expect(
           momentumToShow(
-            { currentStatus: status, momentumTier, deathReason: null },
+            { ...bill, currentStatus: status, momentumTier, deathReason: null },
             { status, endedOn },
           ),
         ).toEqual({ tier: null, deathReason: null });
@@ -546,10 +790,26 @@ describe("momentumToShow", () => {
     }
   });
 
+  it("says nothing of an amendment that's with the states", () => {
+    // The scoring job takes the end of its Congress for the end of it.
+    expect(
+      momentumToShow(
+        {
+          billType: "senate_joint_resolution",
+          title:
+            "A joint resolution proposing an amendment to the Constitution of the United States relative to equal rights for men and women.",
+          currentStatus: "passed_bill",
+          ...dead,
+        },
+        { status: "passed_bill", endedOn: null },
+      ),
+    ).toEqual({ tier: null, deathReason: null });
+  });
+
   it("otherwise shows what's stored", () => {
     expect(
       momentumToShow(
-        { currentStatus: "introduced", ...dead },
+        { ...bill, currentStatus: "introduced", ...dead },
         { status: "introduced", endedOn: null },
       ),
     ).toEqual({ tier: "DEAD", deathReason: "CONGRESS_ENDED" });
@@ -637,8 +897,12 @@ describe("getBillStage — change summaries", () => {
 
 describe("routeDots", () => {
   // x cleared, G gold, o ahead, . never reached
-  const draw = (billType: string, s: Parameters<typeof routeDots>[1]) =>
-    routeDots(billType, s)
+  const draw = (
+    billType: string,
+    s: Parameters<typeof routeDots>[1],
+    title = TITLE,
+  ) =>
+    routeDots({ billType, title }, s)
       .map((d) => ({ cleared: "x", current: "G", ahead: "o", dead: "." })[d])
       .join("");
 
@@ -690,6 +954,30 @@ describe("routeDots", () => {
     expect(dots(type, status, ENDED)).toBe(route);
   });
 
+  it.each([
+    ["house", "introduced", "Goooo", "x...."],
+    ["senate", "introduced", "Goooo", "x...."],
+    ["house", "reported", "xGooo", "xx..."],
+    ["house", "pass_over_house", "xxGoo", "xxx.."],
+    ["senate", "pass_over_senate", "xxGoo", "xxx.."],
+    ["house", "pass_back_senate", "xxxGo", "xxxx."],
+    ["house", "prov_kill_suspensionfailed", "xx...", "xx..."],
+    ["senate", "fail_originating_senate", "xx...", "xx..."],
+    ["house", "fail_second_senate", "xxx..", "xxx.."],
+  ])(
+    "gives a constitutional amendment five: %s, %s: %s, and %s once its Congress ends",
+    (chamber, status, on, off) => {
+      const dotsAt = (endedOn: Date | null) =>
+        draw(
+          `${chamber}_joint_resolution`,
+          { status, steps, endedOn },
+          "Proposing an amendment to the Constitution of the United States.",
+        );
+      expect(dotsAt(null)).toBe(on);
+      expect(dotsAt(ENDED)).toBe(off);
+    },
+  );
+
   it("counts a committee's report, which the stored status leaves out", () => {
     // S. 5718, stored as introduced.
     const reported = rows([
@@ -719,7 +1007,7 @@ describe("routeDots", () => {
   it("has none for an older bill whose log we don't have", () => {
     // H.R. 767 of the 110th: stored as introduced, though the House passed it.
     const older = stage("house_bill", "introduced", [], { congress: 110 });
-    expect(routeDots("house_bill", older)).toEqual([]);
+    expect(draw("house_bill", older)).toBe("");
     const law = stage("house_bill", "enacted_signed", [], { congress: 110 });
     expect(draw("house_bill", law)).toBe("xxxxxx");
   });

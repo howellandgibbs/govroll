@@ -2,7 +2,11 @@
 
 import Link, { useLinkStatus } from "next/link";
 import type { BillSummary, MomentumTier, DeathReason, VoteType } from "@/types";
-import { formatJourneyDate, getJourneySteps } from "@/lib/bill-helpers";
+import {
+  formatJourneyDate,
+  getJourneySteps,
+  type Measure,
+} from "@/lib/bill-helpers";
 import { getTopicForPolicyArea } from "@/lib/topic-mapping";
 import { billHref } from "@/lib/bills/url";
 import { formatBillNumber } from "@/lib/bill-grouping";
@@ -55,13 +59,11 @@ function CardNavIndicator() {
  * ahead = hollow ring · dead route = ahead style faded to 45%.
  */
 export function MiniRoute({
-  billType,
-  currentStatus,
+  bill,
 }: {
-  billType: string;
-  currentStatus: string;
+  bill: Measure & { currentStatus: string };
 }) {
-  const steps = getJourneySteps(billType, currentStatus);
+  const steps = getJourneySteps(bill, bill.currentStatus);
   const dead = steps.some((s) => s.status === "failed");
   return (
     <span className="flex items-center gap-[3px]" aria-hidden>
@@ -262,10 +264,7 @@ export function BillCard({
                 <span className="text-ink-muted text-[10px] font-semibold tracking-[0.14em] uppercase">
                   {stage}
                 </span>
-                <MiniRoute
-                  billType={bill.billType}
-                  currentStatus={bill.currentStatus}
-                />
+                <MiniRoute bill={bill} />
               </div>
             </div>
           </div>

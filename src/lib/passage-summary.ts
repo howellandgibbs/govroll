@@ -15,6 +15,7 @@ import {
   storedActionRows,
   type BillEvent,
 } from "./bill-events";
+import { isConstitutionalAmendment, type Measure } from "./bill-helpers";
 import { stoppedByCongressEnd } from "./momentum";
 import {
   checkStoredStatus,
@@ -93,6 +94,9 @@ export interface ChamberPassage {
   /** Its Congress ended before the bill got through, so nothing more can
    * happen to it. */
   ended?: boolean;
+  /** It proposes to amend the Constitution, so any vote to pass it takes
+   * two-thirds. */
+  amendment?: boolean;
   /** Set on a "pending" chamber when we have no action log for a bill of an
    * ended Congress, so the chamber may have voted without our knowing. */
   unknown?: boolean;
@@ -366,10 +370,11 @@ function howDecided(
  * never passed: a vote on passage can be lost.
  */
 export function summarizeChamberPassage(
-  stored: BillStatusInput & {
-    congressNumber: number | null;
-    latestActionDate: Date | null;
-  },
+  stored: BillStatusInput &
+    Measure & {
+      congressNumber: number | null;
+      latestActionDate: Date | null;
+    },
   actions: readonly StoredAction[],
   rollCalls: RollCallCounts,
   now: Date = new Date(),
@@ -396,6 +401,7 @@ export function summarizeChamberPassage(
       passageRollCallCount: passage,
       proceduralRollCallCount: procedural,
       ended,
+      amendment: isConstitutionalAmendment(stored),
     };
     const rejection = chamberRejection(chamber, bill, setback);
     if (rejection) {
