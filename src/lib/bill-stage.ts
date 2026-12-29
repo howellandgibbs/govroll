@@ -99,6 +99,51 @@ export function getBillStage(
   };
 }
 
+/** A stop on the route, where there's no room to name it. */
+export type RouteDot = "cleared" | "current" | "ahead" | "dead";
+
+/**
+ * A bill's fixed route as dots, for the image a shared link shows. Empty when
+ * we can't say how far it got.
+ *
+ * Once a bill has stopped, nothing is current: the stops it made are cleared
+ * and the rest are dead.
+ */
+export function routeDots(
+  billType: string,
+  { status, steps, endedOn }: Omit<BillStage, "explanation">,
+): RouteDot[] {
+  const made = steps.filter((s) => s.status === "completed");
+  if (status === "introduced") {
+    // Older bills we have no log for are all stored as introduced, and some of
+    // them passed a chamber.
+    if (endedOn && !made.some((s) => s.date)) return [];
+    // A committee's report is in the log, but not in the stored status.
+    if (made.some((s) => s.label === REPORTED)) status = "reported";
+  }
+
+  const route = getJourneySteps(billType, status);
+  const stopped = endedOn !== null || route.some((s) => s.status === "failed");
+  return route.map((stop, i) => {
+    const last = i === route.length - 1;
+    switch (stop.status) {
+      case "completed":
+        return "cleared";
+      case "current":
+        if (!stopped) return "current";
+        // The President's desk and the last stop take more than getting there.
+        return last || awaitsPresident(status) ? "dead" : "cleared";
+      case "failed":
+        // Both chambers had passed it before one turned down the changes.
+        return status === "prov_kill_pingpongfail" && !last
+          ? "cleared"
+          : "dead";
+      case "upcoming":
+        return stopped ? "dead" : "ahead";
+    }
+  });
+}
+
 /**
  * The momentum to show beside that, which decides the "Dead" label and the
  * banner under the title.
@@ -200,6 +245,8 @@ interface Stop {
   detail?: string;
 }
 
+const REPORTED = "Reported by Committee";
+
 const FAILED_STOP: Record<FailureKind, (c: Chamber) => [string, string]> = {
   vote: (c) => [`Failed in ${c}`, `The ${c} voted it down`],
   suspension: () => [
@@ -264,7 +311,7 @@ function stopWords(
       return [`Introduced in ${origin}`, `Filed in the ${origin}`];
     case "reported":
       return [
-        "Reported by Committee",
+        REPORTED,
         "A committee reviewed this bill and advanced it for full consideration",
       ];
     case "passed":
