@@ -38,15 +38,21 @@ export async function generateMetadata({
   const description = rep
     ? pageDescription(rep)
     : "See how this representative votes and compare with public opinion.";
+  // The page opens under a bioguide id too.
+  const canonical = rep
+    ? `/representatives/${rep.slug || rep.bioguideId}`
+    : undefined;
 
   return {
     title,
     description,
+    alternates: canonical ? { canonical } : undefined,
     openGraph: {
       title,
       description,
       siteName: "Govroll",
       type: "profile",
+      ...(canonical ? { url: canonical } : {}),
     },
     twitter: {
       card: "summary",

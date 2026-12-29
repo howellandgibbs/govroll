@@ -2,6 +2,9 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { AddressHero } from "@/components/address-hero";
 import { HAS_ADDRESS_COOKIE } from "@/lib/address-cookie";
+import { pageMetadata } from "@/lib/page-metadata";
+
+export const metadata = pageMetadata({ path: "/" });
 
 export default async function HomePage() {
   // Server-side redirect for returning users: avoids the hero flash

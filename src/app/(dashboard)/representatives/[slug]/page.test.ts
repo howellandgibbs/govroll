@@ -9,11 +9,22 @@ const { generateMetadata } = await import("./page");
 
 /** What search engines and shared links say about a member's page. */
 async function describePage(member: object) {
-  findUnique.mockResolvedValue({ district: null, ...member });
-  const { title, description, openGraph } = await generateMetadata({
-    params: Promise.resolve({ slug: "somebody" }),
+  findUnique.mockResolvedValue({
+    slug: "some-body",
+    bioguideId: "S000001",
+    district: null,
+    ...member,
   });
-  expect(openGraph).toMatchObject({ title, description });
+  const { title, description, alternates, openGraph } = await generateMetadata({
+    // The page opens under either; only the slug is the page's own address.
+    params: Promise.resolve({ slug: "S000001" }),
+  });
+  expect(openGraph).toMatchObject({
+    title,
+    description,
+    url: "/representatives/some-body",
+  });
+  expect(alternates).toEqual({ canonical: "/representatives/some-body" });
   return { title, description };
 }
 
@@ -49,6 +60,15 @@ describe("a member page's title and description", () => {
       description:
         "Former U.S. Representative for the 13th district of Georgia. See how David Scott (Democrat-GA) voted in Congress and compare with public opinion.",
     });
+  });
+
+  it("gives a page with nobody on it no address", async () => {
+    findUnique.mockResolvedValue(null);
+    const { alternates, openGraph } = await generateMetadata({
+      params: Promise.resolve({ slug: "nobody" }),
+    });
+    expect(alternates).toBeUndefined();
+    expect(openGraph).not.toHaveProperty("url");
   });
 
   it("copes with the row that has no state", async () => {

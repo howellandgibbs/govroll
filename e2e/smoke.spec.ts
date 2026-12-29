@@ -33,3 +33,25 @@ test("contact page renders", async ({ page }) => {
   const response = await page.goto("/contact");
   expect(response?.status()).toBeLessThan(400);
 });
+
+test("each page gives its own address, not the home page's", async ({
+  request,
+}) => {
+  /** Where a tag in the page points. */
+  const paths = (html: string, tag: RegExp) =>
+    [...html.matchAll(tag)].map((match) => new URL(match[1]).pathname);
+  const canonical = /<link rel="canonical" href="([^"]+)"/g;
+
+  for (const path of ["/", "/bills", "/about", "/contact"]) {
+    const html = await (await request.get(path)).text();
+    expect(paths(html, canonical)).toEqual([path]);
+    expect(paths(html, /<meta property="og:url" content="([^"]+)"/g)).toEqual([
+      path,
+    ]);
+    expect(html.match(/<meta property="og:image" /g)).toHaveLength(1);
+  }
+
+  const missing = await request.get("/no-such-page");
+  expect(missing.status()).toBe(404);
+  expect(paths(await missing.text(), canonical)).toEqual([]);
+});

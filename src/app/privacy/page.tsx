@@ -1,11 +1,12 @@
 import Link from "next/link";
-import type { Metadata } from "next";
+import { pageMetadata } from "@/lib/page-metadata";
 
-export const metadata: Metadata = {
+export const metadata = pageMetadata({
+  path: "/privacy",
   title: "Privacy Policy — Govroll",
   description:
     "How Govroll collects, uses, and protects your personal information.",
-};
+});
 
 export default function PrivacyPage() {
   return (

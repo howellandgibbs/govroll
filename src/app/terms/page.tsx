@@ -1,10 +1,11 @@
 import Link from "next/link";
-import type { Metadata } from "next";
+import { pageMetadata } from "@/lib/page-metadata";
 
-export const metadata: Metadata = {
+export const metadata = pageMetadata({
+  path: "/terms",
   title: "Terms of Service — Govroll",
   description: "Terms governing use of the Govroll platform.",
-};
+});
 
 export default function TermsPage() {
   return (

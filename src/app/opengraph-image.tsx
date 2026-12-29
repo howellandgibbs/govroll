@@ -1,8 +1,9 @@
 import { ImageResponse } from "next/og";
+import { SHARE_IMAGE } from "@/lib/page-metadata";
 
-export const alt = "Govroll — See What Your Representatives Are Doing";
-export const size = { width: 1200, height: 630 };
-export const contentType = "image/png";
+export const alt = SHARE_IMAGE.alt;
+export const size = { width: SHARE_IMAGE.width, height: SHARE_IMAGE.height };
+export const contentType = SHARE_IMAGE.type;
 
 // Roll Call palette
 const SAND = "#F2EDE3";
