@@ -6,32 +6,39 @@ export function Footer() {
       <div className="mx-auto max-w-6xl px-6 py-6">
         <div className="flex flex-col items-center justify-between gap-4 sm:flex-row">
           <nav className="text-muted-foreground flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm">
+            {/* The footer is on every page. Without prefetch={false}, all five
+                of these pages load in the background once it's on screen. */}
             <Link
               href="/about"
+              prefetch={false}
               className="hover:text-foreground transition-colors"
             >
               About
             </Link>
             <Link
               href="/privacy"
+              prefetch={false}
               className="hover:text-foreground transition-colors"
             >
               Privacy
             </Link>
             <Link
               href="/terms"
+              prefetch={false}
               className="hover:text-foreground transition-colors"
             >
               Terms
             </Link>
             <Link
               href="/contact"
+              prefetch={false}
               className="hover:text-foreground transition-colors"
             >
               Contact
             </Link>
             <Link
               href="/support"
+              prefetch={false}
               className="hover:text-foreground transition-colors"
             >
               Support Govroll
