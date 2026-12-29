@@ -107,7 +107,7 @@ describe("GET /api/cron/ingest-health", () => {
     expect(body.breaches[0].detail).toContain("not advancing");
   });
 
-  describe("Senate roll calls Congress.gov recorded", () => {
+  describe("roll calls Congress.gov recorded", () => {
     // Congress.gov dates an action to the day; fetch-bills stores UTC midnight.
     // Three days back is always past the grace; one day back never is.
     function utcDaysAgo(days: number) {
@@ -161,7 +161,8 @@ describe("GET /api/cron/ingest-health", () => {
     it("flags one that fetch-votes never stored", async () => {
       await seedFreshCursors();
       const bill = await seedVotedBill({
-        billId: "house_bill-7008-119",
+        billId: "senate_bill-7008-119",
+        billType: "senate_bill",
         latestActionText: cloture(253),
         latestActionDate: utcDaysAgo(3),
       });
@@ -177,7 +178,42 @@ describe("GET /api/cron/ingest-health", () => {
       expect(unread.pipeline).toBe("bill-actions");
       expect(vote.pipeline).toBe("fetch-votes-senate");
       expect(vote.detail).toContain("#253");
-      expect(vote.detail).toContain("house_bill-7008-119");
+      expect(vote.detail).toContain("senate_bill-7008-119");
+    });
+
+    it("flags a House one too, as the bill's latest action or in its history", async () => {
+      await seedFreshCursors();
+      const rule = await seedVotedBill({
+        billId: "house_resolution-5-119",
+        billType: "house_resolution",
+        currentStatus: "passed_simpleres",
+        lastActionRefreshAt: new Date(),
+        latestActionText:
+          "On agreeing to the resolution Agreed to by the Yeas and Nays: 217 - 211 (Roll no. 253).",
+        latestActionDate: utcDaysAgo(3),
+      });
+      await storeLatestAction(rule);
+      await getTestPrisma().billAction.create({
+        data: {
+          billId: rule.id,
+          actionDate: utcDaysAgo(3),
+          chamber: "House",
+          text: "On ordering the previous question Agreed to by the Yeas and Nays: 216 - 213 (Roll No. 252).",
+        },
+      });
+      // The Senate's roll call 253 that day is a different vote.
+      await storeRollCall(rule.id, "senate", 253, utcDaysAgo(3));
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("fetch-votes-house");
+      expect(body.breaches[0].detail).toMatch(
+        /^2 House roll calls .*#252.*#253/,
+      );
+
+      await storeRollCall(rule.id, "house", 252, utcDaysAgo(3));
+      await storeRollCall(rule.id, "house", 253, utcDaysAgo(3));
+      expect((await (await invokeCron(GET)).json()).breaches).toEqual([]);
     });
 
     it("reads them from a bill's action history as well", async () => {

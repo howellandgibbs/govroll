@@ -61,7 +61,7 @@ const FETCH_SPACING_MS = 100;
 // some hours to list a member just sworn in, and Congress.gov a new bill.
 // Past the limit the walk moves on, so a file that never appears can't pin the
 // cursor and grow every run's re-walk forever; ingest-health has already paged
-// by then (SENATE_VOTE_GRACE_HOURS) if it was a Senate vote on a bill. When
+// by then (ROLL_CALL_GRACE_HOURS) if it was a Senate vote on a bill. When
 // Congress.gov failed to serve the bill, the walk stops instead: a backfill
 // that moved on would never come back for its votes.
 const HOLD_INCOMPLETE_DAYS = 7;
