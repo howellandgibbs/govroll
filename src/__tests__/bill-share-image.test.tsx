@@ -1,6 +1,6 @@
 import type { ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ImageResponse draws the card as a PNG. What it's given to draw is enough.
 vi.mock("next/og", () => ({
@@ -31,10 +31,17 @@ async function card(bill: Record<string, unknown>): Promise<string> {
 
 const SAPPHIRE = "background-color:#4164FF";
 const GOLD = "background-color:#FFB62E";
+const RING = "border:3px solid #4164FF";
+const FADED = "opacity:0.45";
 const count = (html: string, style: string) => html.split(style).length - 1;
 
 describe("the image a shared bill link shows", () => {
-  afterEach(() => vi.useRealTimers());
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date("2026-12-29T18:00:00Z") });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it("gives the same status as the bill's page", async () => {
     // H.Res. 1486, still stored as introduced after the House tabled it.
@@ -56,7 +63,8 @@ describe("the image a shared bill link shows", () => {
     expect(html).not.toContain("Introduced");
     // Two stops, and it only made the first.
     expect(count(html, SAPPHIRE)).toBe(1);
-    expect(count(html, "opacity:0.45")).toBe(1);
+    expect(count(html, RING)).toBe(1);
+    expect(count(html, FADED)).toBe(1);
     expect(count(html, GOLD)).toBe(0);
   });
 
@@ -71,10 +79,10 @@ describe("the image a shared bill link shows", () => {
     expect(html).toContain("Signed into law");
     expect(count(html, SAPPHIRE)).toBe(6);
     expect(count(html, GOLD)).toBe(0);
+    expect(count(html, RING)).toBe(0);
   });
 
   it("puts the gold stop where a moving bill is", async () => {
-    vi.useFakeTimers({ now: new Date("2026-12-29T18:00:00Z") });
     const html = await card({
       billId: "house_bill-2-119",
       billType: "house_bill",
@@ -85,5 +93,21 @@ describe("the image a shared bill link shows", () => {
     expect(count(html, SAPPHIRE)).toBe(4);
     expect(count(html, GOLD)).toBe(1);
     expect(html.indexOf(GOLD)).toBeGreaterThan(html.lastIndexOf(SAPPHIRE));
+    expect(html.indexOf(RING)).toBeGreaterThan(html.indexOf(GOLD));
+    expect(count(html, RING)).toBe(1);
+    expect(count(html, FADED)).toBe(0);
+  });
+
+  it("draws no route for an older bill whose log we don't have", async () => {
+    const html = await card({
+      billId: "house_bill-767-110",
+      billType: "house_bill",
+      congressNumber: 110,
+      currentStatus: "introduced",
+      latestActionDate: new Date("2007-11-08"),
+      actions: [],
+    });
+    expect(html).toContain("Introduced in the House");
+    expect(html).not.toContain("border-radius");
   });
 });

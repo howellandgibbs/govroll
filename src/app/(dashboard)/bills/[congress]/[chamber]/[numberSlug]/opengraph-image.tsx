@@ -84,10 +84,10 @@ const DOT_STYLE: Record<RouteDot, React.CSSProperties> = {
   },
 };
 
-/** The bill's own route, one dot a stop, as in the bill lists. */
+/** The bill's own route, one dot a stop. */
 function Route({ dots }: { dots: RouteDot[] }) {
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 22 }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
       {dots.map((dot, i) => (
         <div
           key={i}
@@ -166,6 +166,7 @@ export default async function OgImage({ params }: { params: Params }) {
     ? `${identifier} · ${formatOrdinal(bill.congressNumber)} Congress`
     : identifier;
   const stage = getBillStage(bill, bill.actions, []);
+  const dots = routeDots(bill.billType, stage);
 
   return new ImageResponse(
     <div
@@ -219,8 +220,8 @@ export default async function OgImage({ params }: { params: Params }) {
           alignItems: "center",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 36 }}>
-          <Route dots={routeDots(bill.billType, stage)} />
+        <div style={{ display: "flex", alignItems: "center", gap: 30 }}>
+          {dots.length > 0 && <Route dots={dots} />}
           <div
             style={{
               display: "flex",
