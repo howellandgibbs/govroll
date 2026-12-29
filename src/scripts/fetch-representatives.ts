@@ -7,6 +7,7 @@ import {
 } from "../lib/congress-legislators";
 import {
   FORMER_CHAMBER,
+  isFormerMember,
   SITTING_CHAMBERS,
   type Seat,
 } from "../lib/member-status";
@@ -52,6 +53,24 @@ export function normalizeDistrict(
 }
 
 /**
+ * What a member is called besides their first and last name.
+ *
+ * What they go by is the entry's nickname for some ("Bernie" Sanders). Others
+ * have it after their first name ("James (Jim)" Moylan) or in its place ("Jim"
+ * Justice, whom the Senate lists as James C. Justice).
+ */
+function otherNames({ first, nickname, official_full }: Legislator["name"]) {
+  const bracketed = first.match(/\((.+)\)/)?.[1];
+  const listedAs = official_full?.split(" ")[0] ?? first;
+  // The House lists "C." Franklin as Scott, and nobody goes by an initial.
+  const isShortForm = first.length < listedAs.length && !first.endsWith(".");
+  return {
+    nickname: nickname ?? bracketed ?? (isShortForm ? first : null),
+    officialName: official_full ?? null,
+  };
+}
+
+/**
  * A member's columns, from their entry in the legislators files. The slug
  * isn't one of them: it's chosen once, on create, and never rewritten.
  */
@@ -72,6 +91,7 @@ export function memberFields(legislator: Legislator) {
     bioguideId,
     firstName: first,
     lastName: last,
+    ...otherNames(legislator.name),
     state: term.state,
     district: normalizeDistrict(term.district, chamber),
     party: term.party,
@@ -232,6 +252,22 @@ export async function fetchRepresentativesFunction() {
             termEnd: end ? new Date(end) : null,
           },
         }),
+      );
+    }
+    // Those who left before we kept these names get theirs now, while the file
+    // of former members is here.
+    for (const { id, name } of former) {
+      const row = rowByBioguide.get(id?.bioguide);
+      if (!row || !isFormerMember(row.chamber)) continue;
+      const names = otherNames(name);
+      if (
+        row.nickname === names.nickname &&
+        row.officialName === names.officialName
+      ) {
+        continue;
+      }
+      await write("updated", row, () =>
+        prisma.representative.update({ where: { id: row.id }, data: names }),
       );
     }
 

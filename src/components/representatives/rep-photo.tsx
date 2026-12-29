@@ -5,16 +5,15 @@ import { useState } from "react";
 
 interface RepPhotoProps {
   bioguideId: string | null;
-  firstName: string | undefined;
-  lastName: string | undefined;
+  /** The member as named beside the photo: see memberName(). */
+  name: string;
+  lastName: string;
   /** Extra classes for the <img>. Use to override object-position. */
   imgClassName?: string;
   /** Extra classes for the initials fallback (font-size, etc.). */
   fallbackClassName?: string;
   /** Skip lazy-loading for above-the-fold photos. */
   priority?: boolean;
-  /** Alt-text override; defaults to first + last name. */
-  alt?: string;
 }
 
 /**
@@ -25,15 +24,14 @@ interface RepPhotoProps {
  */
 export function RepPhoto({
   bioguideId,
-  firstName,
+  name,
   lastName,
   imgClassName = "object-top",
   fallbackClassName = "text-2xl",
   priority = false,
-  alt,
 }: RepPhotoProps) {
   const [failed, setFailed] = useState(false);
-  const initials = `${firstName?.[0] ?? ""}${lastName?.[0] ?? ""}`;
+  const initials = `${name[0] ?? ""}${lastName[0] ?? ""}`;
 
   if (!bioguideId || failed) {
     return (
@@ -48,7 +46,7 @@ export function RepPhoto({
   return (
     <Image
       src={`/api/photos/${bioguideId}`}
-      alt={alt ?? `${firstName ?? ""} ${lastName ?? ""}`.trim()}
+      alt={name}
       fill
       sizes="(max-width: 640px) 80px, 120px"
       className={`pointer-events-none object-cover select-none ${imgClassName}`}

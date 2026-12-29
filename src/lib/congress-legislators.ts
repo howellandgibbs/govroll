@@ -31,7 +31,17 @@ export interface Legislator {
   /** `lis` is the Senate's own id ("S428"). Everyone who has sat there since
    *  1989 has one. */
   id: { bioguide: string; lis?: string };
-  name: { first: string; last: string };
+  name: {
+    /** The legal one for some ("Alejandro"), a short form for others ("Jim"),
+     *  and now and then both ("James (Jim)"). */
+    first: string;
+    last: string;
+    /** For some of those who go by one, "Bernie". */
+    nickname?: string;
+    /** As the House or the Senate lists them. Everyone who has served since
+     *  late 2012 has one. */
+    official_full?: string;
+  };
   /** Oldest first. */
   terms: LegislatorTerm[];
 }

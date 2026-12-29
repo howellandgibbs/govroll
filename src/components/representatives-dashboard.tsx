@@ -217,7 +217,7 @@ export function RepresentativesDashboard() {
                   <div className="border-ink bg-sand relative h-[46px] w-[46px] flex-shrink-0 overflow-hidden rounded-full border-[1.5px]">
                     <RepPhoto
                       bioguideId={rep.bioguideId}
-                      firstName={rep.firstName}
+                      name={rep.name}
                       lastName={rep.lastName}
                       imgClassName="object-[center_20%]"
                       fallbackClassName="text-sm font-extrabold"
@@ -227,8 +227,8 @@ export function RepresentativesDashboard() {
                   {/* Info — name is primary, everything else is muted */}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <p className="text-ink truncate text-base leading-snug font-bold">
-                        {rep.firstName} {rep.lastName}
+                      <p className="text-ink text-base leading-snug font-bold">
+                        {rep.name}
                       </p>
                       <span
                         className="party-node party-node--sm"

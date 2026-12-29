@@ -7,7 +7,7 @@ import { isYesVote, voteContextLabel } from "@/lib/votes";
 
 interface RepKeyVotesProps {
   keyVotes: RepVoteRecord[];
-  repFirstName: string;
+  repName: string;
 }
 
 /**
@@ -30,7 +30,7 @@ function formatVoteDate(record: RepVoteRecord): string {
   });
 }
 
-export function RepKeyVotes({ keyVotes, repFirstName }: RepKeyVotesProps) {
+export function RepKeyVotes({ keyVotes, repName }: RepKeyVotesProps) {
   if (keyVotes.length === 0) return null;
 
   return (
@@ -39,7 +39,7 @@ export function RepKeyVotes({ keyVotes, repFirstName }: RepKeyVotesProps) {
         Key Votes
       </h2>
       <p className="text-ink-muted -mt-1 text-sm">
-        {`How ${repFirstName} voted on final passage of bills`}
+        {`How ${repName} voted on final passage of bills`}
       </p>
 
       <div className="space-y-2">

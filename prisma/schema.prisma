@@ -181,6 +181,11 @@ model Representative {
   slug           String?              @unique
   firstName      String
   lastName       String
+  // The short name they go by ("Bernie"; most have none), and their name as
+  // the House or the Senate lists it ("Bernard Sanders"). memberName() in
+  // src/lib/representative-utils.ts picks the one to show.
+  nickname       String?
+  officialName   String?
   state          String
   district       String?
   party          String

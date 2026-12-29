@@ -8,17 +8,26 @@ export function legislator({
   lis,
   first,
   last,
+  nickname,
+  official,
   ...term
 }: {
   bioguide: string;
   lis?: string;
   first: string;
   last: string;
+  nickname?: string;
+  official?: string;
 } & Pick<LegislatorTerm, "type" | "state"> &
   Partial<LegislatorTerm>): Legislator {
   return {
     id: { bioguide, ...(lis ? { lis } : {}) },
-    name: { first, last },
+    name: {
+      first,
+      last,
+      ...(nickname ? { nickname } : {}),
+      ...(official ? { official_full: official } : {}),
+    },
     terms: [
       {
         start: "2025-01-03",

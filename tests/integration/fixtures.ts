@@ -24,6 +24,7 @@ export async function seedBill(
     sponsor: string;
     sponsorBioguideId: string;
     cosponsorCount: number;
+    policyArea: string;
     displayTitle: string;
     shortText: string;
     fullText: string;
@@ -59,6 +60,8 @@ export async function seedRepresentative(
     bioguideId: string;
     firstName: string;
     lastName: string;
+    nickname: string;
+    officialName: string;
     state: string;
     district: string;
     party: string;
@@ -71,6 +74,8 @@ export async function seedRepresentative(
     bioguideId: overrides.bioguideId ?? `B${String(repSeq).padStart(6, "0")}`,
     firstName: overrides.firstName ?? "Test",
     lastName: overrides.lastName ?? `Rep${repSeq}`,
+    nickname: overrides.nickname,
+    officialName: overrides.officialName,
     state: overrides.state ?? "CA",
     district: overrides.district ?? "1",
     party: overrides.party ?? "Democrat",

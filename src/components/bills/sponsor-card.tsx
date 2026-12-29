@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { partyLetter } from "@/lib/representative-utils";
+import { memberName, partyLetter } from "@/lib/representative-utils";
 import { parseSponsorString } from "@/lib/sponsor";
 import { RepPhoto } from "@/components/representatives/rep-photo";
 
@@ -11,6 +11,8 @@ type RepMatch = {
   slug: string | null;
   firstName: string;
   lastName: string;
+  nickname: string | null;
+  officialName: string | null;
 } | null;
 
 type Cosponsor = {
@@ -18,6 +20,8 @@ type Cosponsor = {
   slug: string | null;
   firstName: string;
   lastName: string;
+  nickname: string | null;
+  officialName: string | null;
   state: string;
   party: string;
 };
@@ -25,7 +29,7 @@ type Cosponsor = {
 interface SponsorCardProps {
   /** Raw sponsor text string from `Bill.sponsor`. */
   sponsor: string | null;
-  /** Matched Representative row, if we were able to join on name+state. */
+  /** The sponsor's own row, if they have a page here. */
   rep: RepMatch;
   /**
    * Full cosponsor list (excluding withdrawn). May be empty for bills whose
@@ -120,6 +124,7 @@ function coalitionLine(
  *  encoded by letter only — identical frames for every party, no tints. */
 function CosponsorRow({ cosponsor }: { cosponsor: Cosponsor }) {
   const href = `/representatives/${cosponsor.slug || cosponsor.bioguideId}`;
+  const name = memberName(cosponsor);
   return (
     <Link
       href={href}
@@ -128,16 +133,13 @@ function CosponsorRow({ cosponsor }: { cosponsor: Cosponsor }) {
       <div className="bg-muted relative h-7 w-7 flex-shrink-0 overflow-hidden rounded-full">
         <RepPhoto
           bioguideId={cosponsor.bioguideId}
-          firstName={cosponsor.firstName}
+          name={name}
           lastName={cosponsor.lastName}
-          alt={`${cosponsor.firstName} ${cosponsor.lastName}`}
           imgClassName="object-[center_20%]"
           fallbackClassName="text-xs font-semibold"
         />
       </div>
-      <p className="text-ink min-w-0 flex-1 truncate text-base">
-        {cosponsor.firstName} {cosponsor.lastName}
-      </p>
+      <p className="text-ink min-w-0 flex-1 text-base leading-snug">{name}</p>
       <span className="flex flex-shrink-0 items-center gap-1.5">
         <span className="party-node party-node--sm">
           {partyLetter(cosponsor.party)}
@@ -172,7 +174,8 @@ export function SponsorCard({
           : "U.S. Representative";
 
   const locationLabel = `${parsed.state}${parsed.district ? `-${parsed.district}` : ""}`;
-  const displayName = `${parsed.firstName} ${parsed.lastName}`;
+  // Named as on the page the card links to, if there is one.
+  const displayName = memberName(rep ?? parsed);
 
   const demCosponsors = cosponsors.filter((c) => partyCode(c.party) === "D");
   const repCosponsors = cosponsors.filter((c) => partyCode(c.party) === "R");
@@ -201,16 +204,15 @@ export function SponsorCard({
   const canExpand = cosponsors.length > 0;
 
   // Sponsor identity row — photo, name, chamber, "View profile" arrow. The
-  // whole row links to the rep's profile when we have a match; otherwise
-  // it's a static div (prior Congress / name-join miss).
+  // whole row links to the rep's profile when they have one; otherwise it's
+  // a static div (most sponsors from earlier Congresses).
   const sponsorRow = (
     <>
       <div className="bg-muted relative h-15 w-12 flex-shrink-0 overflow-hidden rounded-md">
         <RepPhoto
           bioguideId={rep?.bioguideId ?? null}
-          firstName={parsed.firstName}
+          name={displayName}
           lastName={parsed.lastName}
-          alt={displayName}
           imgClassName="object-[center_20%]"
           fallbackClassName="text-sm font-semibold"
         />

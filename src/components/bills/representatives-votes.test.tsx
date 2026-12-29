@@ -51,6 +51,7 @@ function rep(overrides: Record<string, unknown> = {}) {
   return {
     bioguideId: "T000001",
     slug: "test-member",
+    name: "Test Member",
     firstName: "Test",
     lastName: "Member",
     state: "OH",

@@ -80,8 +80,10 @@ describe("what the AI is told about a bill", () => {
       ],
     });
     const member = await seedRepresentative({
-      firstName: "Jane",
+      firstName: "Janet",
       lastName: "Doe",
+      nickname: "Jane",
+      officialName: "Janet Q. Doe",
       state: "OH",
       district: "3",
       chamber: "representative",

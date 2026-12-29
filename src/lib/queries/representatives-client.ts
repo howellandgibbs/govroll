@@ -7,6 +7,7 @@
 import { vacantSeats, type SeatInCongress } from "@/lib/representative-utils";
 
 export interface RepByAddress {
+  /** The one to show: see memberName(). */
   name: string;
   party: string;
   bioguideId: string;

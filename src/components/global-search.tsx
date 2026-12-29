@@ -14,6 +14,7 @@ import { Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   chamberLabel,
+  memberName,
   partyLetter,
   seatCode,
 } from "@/lib/representative-utils";
@@ -486,16 +487,14 @@ function RepRow({ id, rep, active, onMouseEnter, onSelect }: RepRowProps) {
       <div className="border-ink bg-sand relative size-9 flex-shrink-0 overflow-hidden rounded-full border-[1.5px]">
         <RepPhoto
           bioguideId={rep.bioguideId}
-          firstName={rep.firstName}
+          name={memberName(rep)}
           lastName={rep.lastName}
           imgClassName="object-cover object-top"
           fallbackClassName="text-xs font-medium"
         />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="text-ink truncate font-medium">
-          {rep.firstName} {rep.lastName}
-        </div>
+        <div className="text-ink font-medium">{memberName(rep)}</div>
         <div className="text-ink-muted truncate text-xs">
           {chamberAndDistrict}
         </div>
