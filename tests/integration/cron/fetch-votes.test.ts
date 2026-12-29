@@ -172,26 +172,47 @@ function rosterXml(senators: { lis: string; bioguide: string }[]) {
   return `<senators>${items}</senators>`;
 }
 
+/** The live Clerk's answer for a vote it has no file for, since Dec 29 2026.
+ *  Before that it was a 200 with a one-line error document. */
+const noSuchVote = () =>
+  HttpResponse.text(
+    "The vote file could not be read. Please try again later.",
+    { status: 500 },
+  );
+
 /**
- * Serve House roll calls by number for the session they fall in. Any other
- * roll number or year answers like the live Clerk does for an unpublished
- * roll: a 200 with a one-line error document. Returns the files requested, as
- * "2026/314".
+ * Serve House roll calls by number for the session they fall in. The votes
+ * before a session's first one here are on file too, as quorum calls, and so
+ * is the first vote of a year that's over; past its last one there's no file.
+ * Returns the files requested, as "2026/314".
  */
 function mockHouse(rolls: Parameters<typeof houseRollXml>[0][]): string[] {
   const requested: string[] = [];
   server.use(
     http.get("https://clerk.house.gov/evs/:year/:file", ({ params }) => {
+      const year = Number(params.year);
       const n = Number(String(params.file).replace(/\D/g, ""));
-      requested.push(`${params.year}/${n}`);
-      const rc = rolls.find(
-        (r) => r.roll === n && sessionOf(r) === Number(params.year),
-      );
-      return rc
-        ? HttpResponse.text(houseRollXml(rc))
-        : HttpResponse.text(
-            `<xml>Error sanitizing file "${params.file}". Please try again.</xml>`,
-          );
+      requested.push(`${year}/${n}`);
+      const session = rolls.filter((r) => sessionOf(r) === year);
+      const rc = session.find((r) => r.roll === n);
+      if (rc) return HttpResponse.text(houseRollXml(rc));
+      const newest =
+        session.length > 0
+          ? Math.max(...session.map((r) => r.roll))
+          : year < new Date().getUTCFullYear()
+            ? 1
+            : 0;
+      return n <= newest
+        ? HttpResponse.text(
+            houseRollXml({
+              roll: n,
+              day: `${year}-01-10`,
+              legisNum: "QUORUM",
+              question: "Call by States",
+              voters: [],
+            }),
+          )
+        : noSuchVote();
     }),
   );
   return requested;
@@ -768,10 +789,19 @@ describe("GET /api/cron/fetch-votes", () => {
       },
     });
 
-    const requested = mockHouse([]);
+    const requested = mockHouse([
+      {
+        roll: 7,
+        day: earlier,
+        legisNum: "H R 7",
+        question: "On Passage",
+        voters: [{ bioguideId: rep.bioguideId, vote: "Yea" }],
+      },
+    ]);
     const res = await invokeCron(GET);
     expect(res.status).toBe(200);
-    expect(requested).toEqual(["2026/8"]);
+    // Then the votes around it, to be sure that 8 is the next one.
+    expect(requested).toEqual(["2026/8", "2026/7", "2026/9"]);
   });
 
   it("resumes from the stale pre-split cursor and advances each chamber's (outage recovery)", async () => {
@@ -1321,7 +1351,7 @@ describe("GET /api/cron/fetch-votes", () => {
         { ...opening, roll: 4, day: "2027-01-06" },
       ]);
       expect((await invokeCron(GET)).status).toBe(200);
-      expect(requested).toEqual(["2027/4", "2027/5"]);
+      expect(requested).toEqual(["2027/4", "2027/5", "2027/4", "2027/6"]);
       expect(await storedRollCalls()).toEqual([
         ...stored,
         "house_bill-29-120 4 2027-01-06T14:30",
@@ -1397,7 +1427,7 @@ describe("GET /api/cron/fetch-votes", () => {
       const requested = mockHouse([]);
       const res = await invokeCron(GET, { search: { since: "2024-01-01" } });
       expect(res.status).toBe(200);
-      expect(requested).toEqual(["2024/1"]);
+      expect(requested).toEqual(["2024/1", "2023/1", "2024/2"]);
     });
   });
 
@@ -1630,6 +1660,63 @@ describe("GET /api/cron/fetch-votes", () => {
     expect(body.ok).toBe(true);
     expect(body.upstreamPaused).toBe(true);
     expect(await cursorKeys()).toEqual(["fetch-votes-senate"]);
+  });
+
+  describe('the Clerk\'s "could not be read"', () => {
+    // Since Dec 29 2026 it says so for any vote that hasn't happened yet.
+    const vote = (roll: number, day: string) => ({
+      roll,
+      day,
+      legisNum: "H R 9",
+      question: "On Passage",
+      voters: [{ bioguideId: "H000009", vote: "Yea" }],
+    });
+
+    async function storedRolls() {
+      const votes = await getTestPrisma().representativeVote.findMany({
+        orderBy: { rollCallNumber: "asc" },
+      });
+      return votes.map((v) => v.rollCallNumber);
+    }
+
+    beforeEach(async () => {
+      await seedRepresentative({
+        bioguideId: "H000009",
+        chamber: "representative",
+      });
+      await seedBill({ billId: "house_bill-9-119" });
+    });
+
+    it("ends the list, and the newest day's votes are stored", async () => {
+      mockHouse([vote(1, etDay(1)), vote(2, etDay(0))]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.upstreamPaused).toBeUndefined();
+      expect(await storedRolls()).toEqual([1, 2]);
+      expect(await cursorKeys()).toContain("fetch-votes-house");
+    });
+
+    it("stops the House when newer votes are on file", async () => {
+      mockHouse([vote(1, etDay(1)), vote(2, etDay(1)), vote(3, etDay(0))]);
+      server.use(
+        http.get("https://clerk.house.gov/evs/2026/roll002.xml", noSuchVote),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.upstreamPaused).toBe(true);
+      const { cursor } = await getTestPrisma().ingestCursor.findUniqueOrThrow({
+        where: { key: "fetch-votes-house" },
+      });
+      expect(cursor.toISOString().slice(0, 10)).toBe(etDay(1));
+    });
+
+    it("stops the House when it's the answer for every vote", async () => {
+      server.use(http.get("https://clerk.house.gov/evs/*", noSuchVote));
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.upstreamPaused).toBe(true);
+      expect(await cursorKeys()).toEqual(["fetch-votes-senate"]);
+    });
   });
 
   it("still returns 500 on a non-transient failure (systemic failure is not laundered into ok)", async () => {
