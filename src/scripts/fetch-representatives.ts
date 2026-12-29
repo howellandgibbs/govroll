@@ -1,12 +1,26 @@
 import "dotenv/config";
+import type { PrismaClient, Representative } from "../generated/prisma/client";
 import {
-  currentTerm,
-  fetchCurrentLegislators,
+  lastTerm,
+  legislatorFiles,
+  type Legislator,
 } from "../lib/congress-legislators";
+import {
+  FORMER_CHAMBER,
+  SITTING_CHAMBERS,
+  type Seat,
+} from "../lib/member-status";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
 import { congressGovMemberUrl, nameToSlug } from "../lib/slug";
 
 const prisma = createStandalonePrisma();
+
+// The House has 441 members, counting the six without a vote on the floor, and
+// the Senate 100, and rarely more than a handful of seats are empty. A file
+// with fewer people than this was cut short, or published halfway through a
+// change of Congress.
+const MIN_REPRESENTATIVES = 400;
+const MIN_SENATORS = 90;
 
 /**
  * Normalize a member's district number for storage.
@@ -38,20 +52,51 @@ export function normalizeDistrict(
 }
 
 /**
+ * A member's columns, from their entry in the legislators files. The slug
+ * isn't one of them: it's chosen once, on create, and never rewritten.
+ */
+export function memberFields(legislator: Legislator) {
+  const bioguideId = legislator.id?.bioguide;
+  const term = lastTerm(legislator);
+  if (!bioguideId || !term) {
+    console.warn(
+      `Skipping legislator without bioguide id or term: ${legislator.name?.first} ${legislator.name?.last}`,
+    );
+    return null;
+  }
+  const { first, last } = legislator.name;
+  // Delegates and the resident commissioner are "rep" terms too, and are
+  // stored as representatives — same as the GovTrack era.
+  const chamber: Seat = term.type === "sen" ? "senator" : "representative";
+  return {
+    bioguideId,
+    firstName: first,
+    lastName: last,
+    state: term.state,
+    district: normalizeDistrict(term.district, chamber),
+    party: term.party,
+    chamber,
+    imageUrl: `https://bioguide.congress.gov/bioguide/photo/${bioguideId[0]}/${bioguideId}.jpg`,
+    link: congressGovMemberUrl(bioguideId, first, last),
+    phone: term.phone ?? null,
+    termEnd: term.end ? new Date(term.end) : null,
+  };
+}
+
+type MemberFields = NonNullable<ReturnType<typeof memberFields>>;
+
+/**
  * Pick a slug for a brand-new representative that won't trip the unique `slug`
  * constraint. Mirrors backfill-rep-slugs.ts: start from the name-based slug,
  * and when a *different* member already holds it (two same-named reps — e.g.
  * the two Rep. Mike Rogers), disambiguate by state, then by bioguideId as a
  * last resort. Slug is create-only — we never re-slug an existing member — so
  * this runs only on the rare new-member path, where the extra lookups are
- * cheap. Without it, the second same-named member's create threw a unique
- * violation that (pre-fix) aborted the entire weekly sweep.
+ * cheap.
  */
 async function resolveSlugForCreate(
-  firstName: string,
-  lastName: string,
-  state: string,
-  bioguideId: string,
+  db: PrismaClient,
+  { firstName, lastName, state, bioguideId }: MemberFields,
 ): Promise<string> {
   const base = nameToSlug(firstName, lastName);
   const candidates = [
@@ -60,127 +105,163 @@ async function resolveSlugForCreate(
     `${base}-${state.toLowerCase()}-${bioguideId.toLowerCase()}`,
   ];
   for (const slug of candidates) {
-    const existing = await prisma.representative.findUnique({
+    const existing = await db.representative.findUnique({
       where: { slug },
       select: { id: true },
     });
     if (!existing) return slug;
   }
   // Every candidate is taken (vanishingly unlikely). Return the most-specific
-  // one anyway; if even that collides, the per-row catch records it.
+  // one anyway; if even that collides, the create fails and says so.
   return candidates[candidates.length - 1];
 }
 
+/**
+ * Store a member we don't hold and return the row's id. fetch-votes uses this
+ * too, for a voter the roster job hasn't stored: somebody sworn in since its
+ * last run, or who had already left when we began keeping members.
+ */
+export async function createMember(
+  db: PrismaClient,
+  member: MemberFields,
+  sitting: boolean,
+): Promise<number> {
+  await db.representative.createMany({
+    data: {
+      ...member,
+      chamber: sitting ? member.chamber : FORMER_CHAMBER[member.chamber],
+      slug: await resolveSlugForCreate(db, member),
+    },
+    // The two jobs can share a tick, so the other one may have got here first.
+    // An upsert wouldn't do: Prisma runs it as a read and then an insert.
+    skipDuplicates: true,
+  });
+  const { id } = await db.representative.findUniqueOrThrow({
+    where: { bioguideId: member.bioguideId },
+    select: { id: true },
+  });
+  return id;
+}
+
+/** The columns whose value in the file differs from the stored row's. */
+function changedColumns(
+  row: Representative,
+  member: MemberFields,
+): Partial<MemberFields> {
+  // The number belongs to the office. Somebody who moved to the other chamber,
+  // or came back, doesn't keep the old one; otherwise a number missing from the
+  // file leaves the stored one alone.
+  const phone =
+    member.phone ?? (row.chamber === member.chamber ? row.phone : null);
+  return Object.fromEntries(
+    Object.entries({ ...member, phone }).filter(
+      ([column, value]) =>
+        value?.valueOf() !== row[column as keyof MemberFields]?.valueOf(),
+    ),
+  ) as Partial<MemberFields>;
+}
+
+/**
+ * Make the Representative table match the roster file: add who is new, update
+ * who changed, and mark as former whoever is no longer in it. Their row stays,
+ * because their votes hang off it.
+ *
+ * The file alone says who is sitting, never a term's end date. Every House term
+ * ends at noon on Jan 3 and the file follows some hours later (03:21 UTC on
+ * Jan 4 in 2025), and in between nobody should disappear.
+ *
+ * Only what changed is written: bytes sent to the database count against a
+ * small free allowance, and on most days nothing has.
+ */
 export async function fetchRepresentativesFunction() {
   try {
-    const legislators = await fetchCurrentLegislators();
-
-    // Prefetch the bioguideIds we already store so each member costs a single
-    // write (update OR create) instead of a find-then-write pair. With ~540
-    // members that halves the DB round trips for the whole sweep — the gap
-    // between finishing comfortably and tipping over the function budget into a
-    // 504 when the connection pooler is slow (the observed failure mode). We
-    // add to the set after each create so a (vanishingly rare) duplicate
-    // bioguideId within one batch still resolves to an update, not a unique
-    // violation — preserving the old find-per-row behavior.
-    const existingRows = await prisma.representative.findMany({
-      select: { bioguideId: true },
-    });
-    const existingBioguideIds = new Set(
-      existingRows
-        .map((r) => r.bioguideId)
-        .filter((id): id is string => Boolean(id)),
+    const files = legislatorFiles();
+    const members = (await files.current()).flatMap(
+      (l) => memberFields(l) ?? [],
     );
-
-    let processed = 0;
-    const errors: Array<{ bioguideId: string; error: string }> = [];
-
-    for (const legislator of legislators) {
-      const bioguideId = legislator.id?.bioguide;
-      const term = currentTerm(legislator);
-
-      if (!bioguideId || !term) {
-        console.warn(
-          `Skipping legislator without bioguide id or term: ${legislator.name?.first} ${legislator.name?.last}`,
-        );
-        continue;
-      }
-
-      const imageUrl = `https://bioguide.congress.gov/bioguide/photo/${bioguideId[0]}/${bioguideId}.jpg`;
-      // Delegates and the resident commissioner are "rep" terms too, and are
-      // stored as representatives — same as the GovTrack era.
-      const chamber = term.type === "sen" ? "senator" : "representative";
-      const district = normalizeDistrict(term.district, chamber);
-
-      // Columns shared by create and update. Slug is intentionally absent —
-      // it's set once on create (see resolveSlugForCreate) and never rewritten.
-      const fields = {
-        firstName: legislator.name.first,
-        lastName: legislator.name.last,
-        state: term.state,
-        district,
-        party: term.party,
-        chamber,
-        imageUrl,
-        link: congressGovMemberUrl(
-          bioguideId,
-          legislator.name.first,
-          legislator.name.last,
-        ),
-        termEnd: term.end ? new Date(term.end) : null,
-      };
-
-      // Per-row try/catch: one bad member (e.g. a slug unique-collision
-      // between two same-named reps on the create path) must NOT abort the
-      // whole weekly roster sweep. Log + count it and continue. A run that
-      // fails *every* row throws below, so the cron still alerts loudly.
-      try {
-        if (existingBioguideIds.has(bioguideId)) {
-          await prisma.representative.update({
-            where: { bioguideId },
-            data: fields,
-          });
-        } else {
-          const slug = await resolveSlugForCreate(
-            fields.firstName,
-            fields.lastName,
-            fields.state,
-            bioguideId,
-          );
-          await prisma.representative.create({
-            data: { bioguideId, slug, ...fields },
-          });
-          // Keep the set authoritative within this run so a repeated
-          // bioguideId updates the row we just created instead of colliding.
-          existingBioguideIds.add(bioguideId);
-        }
-        processed++;
-      } catch (rowError: unknown) {
-        const msg =
-          rowError instanceof Error ? rowError.message : String(rowError);
-        console.error(`Failed to upsert representative ${bioguideId}:`, msg);
-        errors.push({ bioguideId, error: msg });
-      }
-    }
-
-    console.log(
-      `Representatives: ${processed} upserted, ${errors.length} failed (of ${legislators.length} members).`,
-    );
-
-    // Had rows but wrote nothing → the run is broken (DB down, schema drift)
-    // even though no exception bubbled out of the loop. Surface it so the
-    // route returns 500 + alerts rather than a green success that wrote zero.
-    if (legislators.length > 0 && processed === 0) {
+    const senators = members.filter((m) => m.chamber === "senator").length;
+    const representatives = members.length - senators;
+    if (representatives < MIN_REPRESENTATIVES || senators < MIN_SENATORS) {
       throw new Error(
-        `fetch-representatives: all ${legislators.length} roster rows failed to upsert`,
+        `fetch-representatives: the roster file lists only ${representatives} representatives and ${senators} senators, so nothing was changed`,
       );
     }
 
-    return { processed, errorCount: errors.length };
+    const rows = await prisma.representative.findMany();
+    const rowByBioguide = new Map(rows.map((r) => [r.bioguideId, r]));
+    const counts = { created: 0, updated: 0, retired: 0 };
+    const failed: string[] = [];
+    // One bad row mustn't stop the rest. It fails the run at the end instead.
+    const write = async (
+      kind: keyof typeof counts,
+      who: { bioguideId: string; firstName: string; lastName: string },
+      query: () => Promise<unknown>,
+    ) => {
+      const name = `${who.firstName} ${who.lastName} (${who.bioguideId})`;
+      try {
+        await query();
+        counts[kind]++;
+        console.log(`Representatives: ${kind} ${name}`);
+      } catch (error: unknown) {
+        console.error(
+          `Representatives: ${name} not ${kind}:`,
+          error instanceof Error ? error.message : error,
+        );
+        failed.push(name);
+      }
+    };
+
+    const inFile = new Set(members.map((m) => m.bioguideId));
+    const leaving = rows.flatMap((row) => {
+      const seat = SITTING_CHAMBERS.find((s) => s === row.chamber);
+      return seat && !inFile.has(row.bioguideId) ? [{ row, seat }] : [];
+    });
+    // Whoever leaves goes first, so that no seat has two members. The file is
+    // read before anything is written: if it can't be, nothing has changed.
+    const former = leaving.length > 0 ? await files.historical() : [];
+    for (const { row, seat } of leaving) {
+      const entry = former.find((l) => l.id?.bioguide === row.bioguideId);
+      const end = entry && lastTerm(entry)?.end;
+      await write("retired", row, () =>
+        prisma.representative.update({
+          where: { id: row.id },
+          data: {
+            chamber: FORMER_CHAMBER[seat],
+            // The stored date is when the term was due to end. If the file
+            // can't give the real one, it's better to have none.
+            termEnd: end ? new Date(end) : null,
+          },
+        }),
+      );
+    }
+
+    for (const member of members) {
+      const row = rowByBioguide.get(member.bioguideId);
+      if (!row) {
+        await write("created", member, () =>
+          createMember(prisma, member, true),
+        );
+        continue;
+      }
+      const data = changedColumns(row, member);
+      if (Object.keys(data).length === 0) continue;
+      await write("updated", member, () =>
+        prisma.representative.update({ where: { id: row.id }, data }),
+      );
+    }
+
+    if (failed.length > 0) {
+      throw new Error(
+        `fetch-representatives: couldn't write ${failed.length} members: ${failed.join(", ")}`,
+      );
+    }
+    console.log(
+      `Representatives: ${members.length} in office; ${counts.created} created, ${counts.updated} updated, ${counts.retired} retired.`,
+    );
+    return { members: members.length, ...counts };
   } catch (error: unknown) {
-    // Systemic failure (roster source unreachable, DB down, or all-rows-failed
-    // above). Log and re-throw so the cron route surfaces a 500 + reportError
-    // instead of laundering the outage into a green {ok:true}.
+    // Log and re-throw so the cron route surfaces a 500 + reportError instead
+    // of laundering the failure into a green {ok:true}.
     console.error(
       "Error fetching representatives:",
       error instanceof Error ? error.message : error,

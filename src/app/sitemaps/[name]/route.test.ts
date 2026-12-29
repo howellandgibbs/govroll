@@ -41,6 +41,8 @@ describe("GET /sitemaps/[name]", () => {
     expect(xml).toContain(
       "<loc>https://www.govroll.com/representatives/X000001</loc>",
     );
+    // Everybody with a page is listed, whether or not they're still in office.
+    expect(repFindMany.mock.calls[0][0]).not.toHaveProperty("where");
   });
 
   it("pages one Congress's bills with canonical slugged URLs", async () => {

@@ -11,6 +11,9 @@ import { isTransientCongressError, withRetry } from "./congress-api";
  *            and one XML per vote (voters carry LIS ids, mapped to bioguide via
  *            the Senate's own member roster).
  *
+ * Both file votes by session, and a `year` here is the year a session began
+ * in, not the year of the vote (see sessionYears).
+ *
  * Replaced GovTrack's /vote + /vote_voter API in Oct 2026, when govtrack.us
  * went behind a Cloudflare bot challenge that 403s every server-side client.
  * GovTrack built its vote data from these same files, so the parsing and the
@@ -68,7 +71,6 @@ export interface ParsedVoter {
 export interface ParsedRollCall {
   chamber: VoteChamber;
   congress: number;
-  year: number;
   rollCallNumber: number;
   /**
    * US Eastern wall-clock time stored in UTC fields (19:05 ET → 19:05Z). That
@@ -306,7 +308,20 @@ function etWallClock(
   return new Date(Date.UTC(year, month, day, hour, minute));
 }
 
-/** Senate session for a calendar year: 2025 → 119th, session 1. */
+/**
+ * The sessions a vote on this ET day ("YYYY-MM-DD") can belong to, by the year
+ * each began in. A session runs from noon on Jan 3 to noon on the next Jan 3:
+ * the last votes of the one that began in 2012, House roll 659 and Senate vote
+ * 251, were cast on Jan 1, 2013. Jan 3 can have votes of both.
+ */
+export function sessionYears(day: string): number[] {
+  const year = Number(day.slice(0, 4));
+  const monthDay = day.slice(5);
+  if (monthDay < "01-03") return [year - 1];
+  return monthDay === "01-03" ? [year - 1, year] : [year];
+}
+
+/** The session that began in `year`: 2025 → 119th, session 1. */
 export function congressForYear(year: number): {
   congress: number;
   session: number;
@@ -348,11 +363,6 @@ export async function parseHouseRollCall(
       `Unrecognized House roll-call XML (congress=${congress}, roll=${rollCallNumber})`,
     );
   }
-  const year = Number(y);
-
-  const category = text(meta["vote-desc"]).startsWith("Impeaching ")
-    ? "impeachment"
-    : voteCategory(text(meta["vote-question"]));
 
   const voters: ParsedVoter[] = list(root["vote-data"]?.["recorded-vote"]).map(
     (rv: any) => ({
@@ -367,16 +377,19 @@ export async function parseHouseRollCall(
   return {
     chamber: "house",
     congress,
-    year,
     rollCallNumber,
-    votedAt: etWallClock(year, month, Number(d), Number(hh), Number(mm)),
-    category,
+    votedAt: etWallClock(Number(y), month, Number(d), Number(hh), Number(mm)),
+    // Upstream files every vote described as "Impeaching …" under a category
+    // of its own. Most are motions to table or refer the resolution, so the
+    // question decides here, as it does for any other vote.
+    category: voteCategory(text(meta["vote-question"])),
     billId: houseLegisNumToBillId(text(meta["legis-num"]), congress),
     voters,
   };
 }
 
-/** Fetch roll call `n` of `year`; null when the Clerk hasn't published it. */
+/** Fetch roll call `n` of the session that began in `year`; null when the
+ *  Clerk hasn't published it. */
 export async function fetchHouseRollCall(
   year: number,
   n: number,
@@ -401,22 +414,40 @@ export interface SenateMenuEntry {
   date: string;
 }
 
-/** Parse the per-session vote menu (vote_menu_{congress}_{session}.xml). */
+/**
+ * Parse the vote menu (vote_menu_{congress}_{session}.xml) of the session that
+ * began in `year`. Asked for a session with no votes yet, senate.gov answers
+ * with its latest menu instead (on 2026-12-28 the 120th Congress's menu came
+ * back as the 119th's), so another session's menu counts as empty.
+ */
 export async function parseSenateVoteMenu(
   xml: string,
+  year: number,
 ): Promise<SenateMenuEntry[]> {
   const doc = await parseXml(xml);
   const summary = doc?.vote_summary;
-  const year = Number(text(summary?.congress_year));
-  if (!summary || !year) throw new Error("Unrecognized Senate vote menu XML");
-  return list(summary.votes?.vote).flatMap((v: any) => {
-    // vote_date is "30-Sep" — the year comes from the menu header.
+  const menuYear = Number(text(summary?.congress_year));
+  if (!summary || !menuYear) {
+    throw new Error("Unrecognized Senate vote menu XML");
+  }
+  if (menuYear !== year) return [];
+  const votes = list(summary.votes?.vote).flatMap((v: any) => {
     const [day, mon] = text(v?.vote_date).split("-");
     const month = monthIndex(mon ?? "");
     const voteNumber = Number(text(v?.vote_number));
     if (month === undefined || !voteNumber) return [];
-    const date = `${year}-${String(month + 1).padStart(2, "0")}-${day.padStart(2, "0")}`;
-    return [{ voteNumber, date }];
+    const monthDay = `${String(month + 1).padStart(2, "0")}-${day.padStart(2, "0")}`;
+    return [{ voteNumber, monthDay }];
+  });
+  // vote_date is "30-Sep", with no year. A session's last days are the first
+  // of the next January: its votes dated Jan 1 to 3 are from then if they are
+  // numbered after votes from the rest of the year.
+  const firstAfterJan3 = Math.min(
+    ...votes.filter((v) => v.monthDay > "01-03").map((v) => v.voteNumber),
+  );
+  return votes.map(({ voteNumber, monthDay }) => {
+    const nextYear = monthDay <= "01-03" && voteNumber > firstAfterJan3;
+    return { voteNumber, date: `${nextYear ? year + 1 : year}-${monthDay}` };
   });
 }
 
@@ -427,7 +458,7 @@ export async function fetchSenateVoteMenu(
   const url = `https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_${congress}_${session}.xml`;
   try {
     const res = await get(url);
-    return parseSenateVoteMenu(res.data);
+    return parseSenateVoteMenu(res.data, year);
   } catch (error) {
     // A session with no votes yet (early January) has no menu.
     if (axios.isAxiosError(error) && error.response?.status === 404) return [];
@@ -499,7 +530,6 @@ export async function parseSenateRollCall(
   return {
     chamber: "senate",
     congress,
-    year,
     rollCallNumber,
     votedAt: etWallClock(year, month, Number(m[2]), hour, Number(m[5])),
     category: senateVoteCategory(question),
@@ -512,8 +542,8 @@ export async function parseSenateRollCall(
 const SENATE_VOTE_NOT_AVAILABLE = "roll-call-vote-not-available";
 
 /**
- * Fetch Senate vote `voteNumber` of `year`'s session; null when senate.gov
- * lists the vote but hasn't posted its file yet.
+ * Fetch Senate vote `voteNumber` of the session that began in `year`; null when
+ * senate.gov lists the vote but hasn't posted its file yet.
  *
  * senate.gov answers an unposted vote with a 301 to an HTML page
  * (/legislative/roll-call-vote-not-available.htm), so redirects aren't

@@ -7,28 +7,38 @@ interface RepQuickStatsProps {
   sponsoredBillsCount: number;
 }
 
+/** A share as a whole percentage. Rounding never turns "nearly all" into 100%,
+ *  and somebody just sworn in has no votes to take a share of. */
+function percent(part: number, whole: number): string {
+  if (whole === 0) return "—";
+  const rounded = Math.round((part / whole) * 100);
+  return `${part < whole ? Math.min(rounded, 99) : rounded}%`;
+}
+
 export function RepQuickStats({
   stats,
   sponsoredBillsCount,
 }: RepQuickStatsProps) {
-  const attendancePct = 100 - stats.missedVotePct;
+  const { totalVotes, missedVotes, yeaCount, nayCount } = stats;
+  const votesCast = totalVotes - missedVotes;
+  const yeaOrNay = yeaCount + nayCount;
 
   return (
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <StatCard
-        value={`${attendancePct}%`}
+        value={percent(votesCast, totalVotes)}
         label="Attendance"
-        sublabel={`${stats.missedVotes} missed`}
+        sublabel={`${missedVotes} missed`}
       />
       <StatCard
-        value={stats.totalVotes.toLocaleString("en-US")}
+        value={votesCast.toLocaleString("en-US")}
         label="Votes Cast"
         sublabel="on tracked bills"
       />
       <StatCard
-        value={`${stats.yeaCount + stats.nayCount > 0 ? Math.round((stats.yeaCount / (stats.yeaCount + stats.nayCount)) * 100) : 0}%`}
+        value={percent(yeaCount, yeaOrNay)}
         label="Voted Yea"
-        sublabel={`${stats.yeaCount} of ${stats.yeaCount + stats.nayCount}`}
+        sublabel={`${yeaCount} of ${yeaOrNay}`}
       />
       <StatCard
         value={sponsoredBillsCount.toLocaleString("en-US")}

@@ -1,9 +1,6 @@
 import type { RepresentativeInfo } from "@/types";
-import {
-  partyLetter,
-  chamberLabel,
-  nextElection,
-} from "@/lib/representative-utils";
+import { isSittingMember } from "@/lib/member-status";
+import { partyLetter, seatLabel, termLine } from "@/lib/representative-utils";
 import { RepPhoto } from "./rep-photo";
 
 interface RepHeroProps {
@@ -11,7 +8,7 @@ interface RepHeroProps {
 }
 
 export function RepHero({ rep }: RepHeroProps) {
-  const electionCountdown = nextElection(rep.termEnd, rep.chamber);
+  const term = termLine(rep);
 
   return (
     <div className="border-rule border-l-sapphire bg-paper flex flex-col items-start gap-6 border border-l-4 p-6 sm:flex-row">
@@ -30,10 +27,7 @@ export function RepHero({ rep }: RepHeroProps) {
           <h1 className="wdth-110 text-ink text-3xl leading-tight font-bold sm:text-4xl">
             {rep.firstName} {rep.lastName}
           </h1>
-          <p className="text-ink-muted mt-1 text-base">
-            {chamberLabel(rep.chamber)}
-            {rep.district ? `, ${rep.state}-${rep.district}` : `, ${rep.state}`}
-          </p>
+          <p className="text-ink-muted mt-1 text-base">{seatLabel(rep)}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -45,12 +39,11 @@ export function RepHero({ rep }: RepHeroProps) {
           >
             {partyLetter(rep.party)}
           </span>
-          <span className="text-ink-muted text-sm">
-            Next election {electionCountdown}
-          </span>
+          {term && <span className="text-ink-muted text-sm">{term}</span>}
         </div>
 
-        {rep.phone && (
+        {/* The number is the office's, so it isn't theirs once they leave. */}
+        {rep.phone && isSittingMember(rep.chamber) && (
           <a
             href={`tel:${rep.phone}`}
             className="text-ink-muted hover:text-ink inline-flex items-center gap-2 text-base transition-colors"

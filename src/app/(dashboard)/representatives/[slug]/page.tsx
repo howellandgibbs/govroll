@@ -1,4 +1,7 @@
+import type { Representative } from "@/generated/prisma/client";
+import { isFormerMember, isSittingMember } from "@/lib/member-status";
 import { prisma } from "@/lib/prisma";
+import { seatLabel } from "@/lib/representative-utils";
 import { notFound } from "next/navigation";
 import { RepHero } from "@/components/representatives/rep-hero";
 import { RepDetailInteractive } from "@/components/representatives/rep-detail-interactive";
@@ -9,6 +12,17 @@ async function findRep(slug: string) {
     (await prisma.representative.findUnique({ where: { slug } })) ??
     (await prisma.representative.findUnique({ where: { bioguideId: slug } }))
   );
+}
+
+/** The page in a sentence, for search results and shared links. The votes on it
+ *  can come from both chambers, so it says "Congress". */
+function pageDescription(rep: Representative): string {
+  const from = [rep.party, rep.state].filter(Boolean).join("-");
+  const verb = isSittingMember(rep.chamber) ? "votes" : "voted";
+  const summary = `See how ${rep.firstName} ${rep.lastName} (${from}) ${verb} in Congress and compare with public opinion.`;
+  return isFormerMember(rep.chamber)
+    ? `${seatLabel(rep)}. ${summary}`
+    : summary;
 }
 
 export async function generateMetadata({
@@ -22,7 +36,7 @@ export async function generateMetadata({
   const name = rep ? `${rep.firstName} ${rep.lastName}` : "Representative";
   const title = `${name} — Govroll`;
   const description = rep
-    ? `See how ${rep.firstName} ${rep.lastName} (${rep.party}-${rep.state}) votes in the ${rep.chamber === "senator" ? "Senate" : "House"} and compare with public opinion.`
+    ? pageDescription(rep)
     : "See how this representative votes and compare with public opinion.";
 
   return {

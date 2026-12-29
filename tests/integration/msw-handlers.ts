@@ -37,7 +37,11 @@ export const defaultHandlers = [
     HttpResponse.json({ errormessage: "Invalid Rollcall ID specified." }),
   ),
 
-  // Congress.gov
+  // Congress.gov. No laws, rather than a 404: backfill-bill-actions asks for a
+  // list of them on a third of its runs, and retries for 3s when it fails.
+  http.get("https://api.congress.gov/v3/law/:congress", () =>
+    HttpResponse.json({ bills: [], pagination: { count: 0 } }),
+  ),
   http.get("https://api.congress.gov/v3/*", () =>
     HttpResponse.json({}, { status: 404 }),
   ),
