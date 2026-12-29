@@ -171,13 +171,17 @@ export function SponsorCard({
       ? "U.S. Senator"
       : parsed.chamberPrefix === "Del."
         ? "Delegate"
-        : parsed.chamberPrefix === "Res.Comm."
+        : parsed.chamberPrefix === "Resident Commissioner"
           ? "Resident Commissioner"
           : "U.S. Representative";
 
   const locationLabel = `${parsed.state}${parsed.district ? `-${parsed.district}` : ""}`;
-  // Named as on the page the card links to, if there is one.
-  const displayName = memberName(rep ?? parsed);
+  // Named as on the page the card links to. Until the roster job has filled in
+  // what a member goes by, their row has only the legal name ("Garland Barr"),
+  // and Congress.gov's is better ("Andy Barr").
+  const displayName = memberName(
+    rep?.nickname || rep?.officialName ? rep : parsed,
+  );
 
   const demCosponsors = cosponsors.filter((c) => partyCode(c.party) === "D");
   const repCosponsors = cosponsors.filter((c) => partyCode(c.party) === "R");
