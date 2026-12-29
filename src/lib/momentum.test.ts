@@ -1,9 +1,13 @@
 import { describe, it, expect } from "vitest";
 import {
   computeMomentum,
+  daysSinceCongressEnded,
+  deathAtCongressEnd,
+  getCongressEndDate,
   getCurrentCongress,
   isMajorAction,
   isImminentFloorAction,
+  stoppedByCongressEnd,
 } from "./momentum";
 
 const baseInputs = {
@@ -211,6 +215,21 @@ describe("computeMomentum", () => {
       now,
     );
     expect(concurrent.tier).toBe("ENACTED");
+  });
+
+  it("measure its own chamber turned down → DEAD at once, no reason added", () => {
+    // H.Res. 1486 the day after the House tabled it.
+    const result = computeMomentum(
+      {
+        ...baseInputs,
+        billId: "hres1486-119",
+        currentStatus: "fail_originating_house",
+        latestActionDate: new Date("2026-04-14T00:00:00Z"),
+      },
+      119,
+      now,
+    );
+    expect(result).toMatchObject({ tier: "DEAD", score: 0, deathReason: null });
   });
 
   it("pocket-vetoed bill → DEAD with VETOED", () => {
@@ -481,7 +500,95 @@ describe("getCurrentCongress", () => {
     expect(getCurrentCongress(new Date("2024-12-15T00:00:00Z"))).toBe(118);
   });
 
-  it("rolls over to 120 at Jan 3 2027", () => {
-    expect(getCurrentCongress(new Date("2027-01-03T12:00:00Z"))).toBe(120);
+  it("rolls over to 120 at noon Eastern on Jan 3 2027", () => {
+    // Midnight UTC is still Saturday evening in Washington, with the 119th in
+    // session for another 17 hours.
+    expect(getCurrentCongress(new Date("2027-01-03T00:00:00Z"))).toBe(119);
+    expect(getCurrentCongress(new Date("2027-01-03T16:59:59Z"))).toBe(119);
+    expect(getCurrentCongress(new Date("2027-01-03T17:00:00Z"))).toBe(120);
+    expect(getCurrentCongress(new Date("2028-01-03T17:00:00Z"))).toBe(120);
+  });
+});
+
+describe("when a Congress ends", () => {
+  const day = (iso: string) => new Date(`${iso}T18:00:00Z`);
+  const end = new Date("2027-01-03T17:00:00Z");
+
+  it("counts the days since", () => {
+    expect(daysSinceCongressEnded(119, day("2027-01-02"))).toBeNull();
+    expect(daysSinceCongressEnded(119, day("2027-01-03"))).toBe(0);
+    expect(daysSinceCongressEnded(119, day("2027-01-13"))).toBe(10);
+    expect(daysSinceCongressEnded(120, day("2027-01-13"))).toBeNull();
+    expect(daysSinceCongressEnded(null, day("2027-01-13"))).toBeNull();
+  });
+
+  it("stops what's unfinished", () => {
+    const now = day("2027-01-04");
+    expect(stoppedByCongressEnd("introduced", 119, now)).toEqual(end);
+    expect(stoppedByCongressEnd("pass_over_house", 119, now)).toEqual(end);
+    expect(stoppedByCongressEnd("introduced", 120, now)).toBeNull();
+    for (const done of [
+      "enacted_signed",
+      "passed_simpleres",
+      "passed_concurrentres",
+    ]) {
+      expect(stoppedByCongressEnd(done, 119, now), done).toBeNull();
+    }
+  });
+
+  it("waits 30 days for the bills on the President's desk", () => {
+    const at = (iso: string) =>
+      stoppedByCongressEnd("passed_bill", 119, day(iso));
+    // On Dec 28 2026, 87 bills had reached the President late enough for him to
+    // sign them after the 119th ends.
+    expect(at("2027-01-04")).toBeNull();
+    expect(at("2027-02-02")).toBeNull();
+    expect(at("2027-02-03")).toEqual(end);
+  });
+
+  it("keeps the reason a bill had already died", () => {
+    expect(deathAtCongressEnd("introduced")).toBe("CONGRESS_ENDED");
+    expect(deathAtCongressEnd("prov_kill_cloturefailed")).toBe(
+      "CONGRESS_ENDED",
+    );
+    expect(deathAtCongressEnd("prov_kill_veto")).toBe("VETOED");
+    expect(deathAtCongressEnd("fail_second_senate")).toBe("FAILED_VOTE");
+    expect(deathAtCongressEnd("vetoed_override_fail_originating_house")).toBe(
+      "FAILED_VOTE",
+    );
+    // Voted down or only tabled: the status alone doesn't say.
+    expect(deathAtCongressEnd("fail_originating_house")).toBeNull();
+  });
+
+  it("knows Congresses used to end in March", () => {
+    expect(getCongressEndDate(21)).toEqual(new Date("1831-03-03T17:00:00Z"));
+    expect(getCongressEndDate(72)).toEqual(new Date("1933-03-03T17:00:00Z"));
+    expect(getCongressEndDate(73)).toEqual(new Date("1935-01-03T17:00:00Z"));
+  });
+
+  it("scores the ones still with the President as alive, and the rest as over", () => {
+    const score = (currentStatus: string, now: Date) =>
+      computeMomentum(
+        {
+          ...baseInputs,
+          currentStatus,
+          latestActionDate: new Date("2026-12-20T00:00:00Z"),
+          currentStatusDate: new Date("2026-12-20T00:00:00Z"),
+        },
+        getCurrentCongress(now),
+        now,
+      );
+    const jan = day("2027-01-04");
+    expect(score("passed_bill", jan).tier).toBe("ADVANCING");
+    expect(score("pass_over_house", jan)).toMatchObject({
+      tier: "DEAD",
+      score: 0,
+      deathReason: "CONGRESS_ENDED",
+    });
+    expect(score("passed_simpleres", jan).tier).toBe("ENACTED");
+    expect(score("passed_bill", day("2027-03-01"))).toMatchObject({
+      tier: "DEAD",
+      deathReason: "CONGRESS_ENDED",
+    });
   });
 });

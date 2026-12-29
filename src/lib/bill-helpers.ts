@@ -1,4 +1,7 @@
-// Human-readable helpers for bill types, statuses, and legislative journey
+// Human-readable helpers for bill types and statuses. Client components import
+// this file, so what a bill's action log says lives in bill-stage instead.
+
+import type { Chamber } from "./bill-events";
 
 /**
  * Format a journey-step date in UTC, not the viewer's local timezone.
@@ -107,11 +110,19 @@ export function getBillTypeInfo(billType: string): BillTypeInfo {
   );
 }
 
-function isSimpleResolution(billType: string): boolean {
+/** What to call a measure mid-sentence: "This bill has …". */
+function measureNoun(billType: string): string {
+  if (billType.endsWith("joint_resolution")) return "joint resolution";
+  if (billType.endsWith("concurrent_resolution"))
+    return "concurrent resolution";
+  return billType.endsWith("resolution") ? "resolution" : "bill";
+}
+
+export function isSimpleResolution(billType: string): boolean {
   return billType === "house_resolution" || billType === "senate_resolution";
 }
 
-function isConcurrentResolution(billType: string): boolean {
+export function isConcurrentResolution(billType: string): boolean {
   return (
     billType === "house_concurrent_resolution" ||
     billType === "senate_concurrent_resolution"
@@ -369,40 +380,99 @@ export function getJourneySteps(
     },
     { label: `Passed ${origin}`, description: `Approved by the ${origin}` },
     { label: `Passed ${other}`, description: `Approved by the ${other}` },
-    {
-      label: "Presidential signature",
-      description: "Awaiting the President's signature",
-    },
-    { label: "Became Law", description: "Signed by the President" },
+    ...presidentialStops(currentStatus),
   ];
 
   return markSteps(steps, getBillStatusPosition(currentStatus, billType));
 }
 
+/** The last two stops. Three laws of the 119th Congress were never signed, so
+ *  "Presidential signature" can't be a cleared stop on every law's route. */
+function presidentialStops(
+  currentStatus: string,
+): Omit<JourneyStep, "status">[] {
+  if (currentStatus === "enacted_tendayrule") {
+    return [
+      {
+        label: "Sent to the President",
+        description: "The President didn't sign it",
+      },
+      { label: "Became Law", description: "Became law without a signature" },
+    ];
+  }
+  if (currentStatus === "enacted_veto_override") {
+    return [
+      {
+        label: "Sent to the President",
+        description: "Vetoed by the President",
+      },
+      { label: "Became Law", description: "Congress overrode the veto" },
+    ];
+  }
+  const vetoed =
+    currentStatus === "prov_kill_veto" || currentStatus.startsWith("vetoed_");
+  return [
+    {
+      label: "Presidential signature",
+      description: vetoed
+        ? "Vetoed by the President"
+        : "Awaiting the President's signature",
+    },
+    { label: "Became Law", description: "Signed by the President" },
+  ];
+}
+
+/** What a bill's history adds to its status. Leave a field out when it isn't
+ *  known, and the wording stays general. */
+export interface StatusFacts {
+  /** Its Congress ended before it could finish. */
+  ended?: boolean;
+  /** The day it reached the President, or null if it hasn't yet. */
+  presentedOn?: string | null;
+  /** The President's time to sign or veto it is up. */
+  overdue?: boolean;
+  /** The chamber that has asked for a conference committee. */
+  conferenceAskedBy?: Chamber;
+  /** The chamber that voted down the other one's version. */
+  rejectedBy?: Chamber;
+  /** How it was set aside, if it wasn't voted down. */
+  setAside?: "tabled" | "postponed";
+}
+
 export function getStatusExplanation(
   billType: string,
   currentStatus: string,
+  facts: StatusFacts = {},
 ): { headline: string; detail: string } {
-  const typeInfo = getBillTypeInfo(billType);
+  const noun = measureNoun(billType);
   const origin = getOriginChamber(billType);
   const other = getOtherChamber(billType);
 
   if (currentStatus === "introduced") {
+    const headline = `Introduced in the ${origin}`;
+    if (facts.ended) {
+      return {
+        headline,
+        // Not "but didn't pass": for most older bills we have no action log, and
+        // some did, like the American Health Care Act of 2017.
+        detail: `This ${noun} was introduced in the ${origin}. That Congress has ended, so it can't go any further.`,
+      };
+    }
     if (isSimpleResolution(billType)) {
       return {
-        headline: `Introduced in the ${origin}`,
-        detail: `This ${typeInfo.label.toLowerCase()} has been filed and is awaiting consideration. It only needs to pass the ${origin} to take effect.`,
+        headline,
+        detail: `This ${noun} has been filed and is awaiting consideration. It only needs to pass the ${origin} to take effect.`,
       };
     }
     if (isConcurrentResolution(billType)) {
       return {
-        headline: `Introduced in the ${origin}`,
-        detail: `This ${typeInfo.label.toLowerCase()} has been filed. It will need to pass both the ${origin} and the ${other}.`,
+        headline,
+        detail: `This ${noun} has been filed. It will need to pass both the ${origin} and the ${other}.`,
       };
     }
     return {
-      headline: `Introduced in the ${origin}`,
-      detail: `This ${typeInfo.label.toLowerCase()} has been filed and is working its way through Congress. It will need to pass both the ${origin} and the ${other}, then be signed by the President to become law.`,
+      headline,
+      detail: `This ${noun} has been filed and is working its way through Congress. It will need to pass both the ${origin} and the ${other}, then be signed by the President to become law.`,
     };
   }
 
@@ -420,41 +490,36 @@ export function getStatusExplanation(
     };
   }
 
-  if (currentStatus === "passed_bill") {
+  // `conference_*` is GovTrack's name for a bill both chambers have agreed to
+  // after a conference. Only rows imported before Oct 2026 carry it.
+  if (
+    currentStatus === "passed_bill" ||
+    currentStatus.startsWith("conference_")
+  ) {
     return {
       headline: "Passed Congress",
-      detail: `This ${typeInfo.label.toLowerCase()} has passed both the ${origin} and the ${other}. It is now awaiting the President's signature to become law.`,
-    };
-  }
-
-  if (currentStatus.startsWith("conference_")) {
-    return {
-      headline: "Passed after conference",
-      detail: `The ${origin} and ${other} passed different versions of this bill, so a conference committee worked out the differences. The final version has now passed both chambers and awaits the President's signature.`,
+      detail: `This ${noun} has passed both the ${origin} and the ${other}. ${nextWithPresident(facts)}`,
     };
   }
 
   if (currentStatus === "enacted_signed") {
     return {
       headline: "Signed into law",
-      detail:
-        "The President has signed this bill. It is now the law of the land.",
+      detail: `The President has signed this ${noun}. It is now the law of the land.`,
     };
   }
 
   if (currentStatus === "enacted_tendayrule") {
     return {
       headline: "Became law (unsigned)",
-      detail:
-        "The President did not sign this bill within 10 days while Congress was in session, so it automatically became law.",
+      detail: `The President did not sign this ${noun} within 10 days while Congress was in session, so it automatically became law.`,
     };
   }
 
   if (currentStatus === "enacted_veto_override") {
     return {
       headline: "Enacted — veto overridden",
-      detail:
-        "The President vetoed this bill, but Congress overrode the veto with a two-thirds vote in both chambers. It is now law.",
+      detail: `The President vetoed this ${noun}, but Congress overrode the veto with a two-thirds vote in both chambers. It is now law.`,
     };
   }
 
@@ -462,7 +527,9 @@ export function getStatusExplanation(
   if (currentStatus === "reported") {
     return {
       headline: "Reported by Committee",
-      detail: `A committee in the ${origin} has reviewed this ${typeInfo.label.toLowerCase()} and reported it to the full chamber for consideration.`,
+      detail: facts.ended
+        ? `A committee in the ${origin} sent this ${noun} on for a vote. That Congress has ended, so it can't go any further.`
+        : `A committee in the ${origin} has reviewed this ${noun} and reported it to the full chamber for consideration.`,
     };
   }
 
@@ -470,27 +537,43 @@ export function getStatusExplanation(
   if (currentStatus === "pass_over_house") {
     return {
       headline: "Passed the House",
-      detail: `This ${typeInfo.label.toLowerCase()} has been approved by the House of Representatives and is now before the Senate.`,
+      detail: facts.ended
+        ? `The House passed this ${noun}, but the Senate didn't before that Congress ended.`
+        : `This ${noun} has been approved by the House of Representatives and is now before the Senate.`,
     };
   }
   if (currentStatus === "pass_over_senate") {
     return {
       headline: "Passed the Senate",
-      detail: `This ${typeInfo.label.toLowerCase()} has been approved by the Senate and is now before the House of Representatives.`,
+      detail: facts.ended
+        ? `The Senate passed this ${noun}, but the House didn't before that Congress ended.`
+        : `This ${noun} has been approved by the Senate and is now before the House of Representatives.`,
     };
   }
 
   // Ping-pong (pass back with amendments)
-  if (currentStatus === "pass_back_house") {
+  if (
+    currentStatus === "pass_back_house" ||
+    currentStatus === "pass_back_senate"
+  ) {
+    const last = currentStatus === "pass_back_house" ? "House" : "Senate";
+    const next = last === "House" ? "Senate" : "House";
+    const headline = `Passed ${last} (with changes)`;
+    if (facts.ended) {
+      return {
+        headline,
+        detail: `The House and the Senate passed different versions of this ${noun} and hadn't agreed on one when that Congress ended.`,
+      };
+    }
+    if (facts.conferenceAskedBy) {
+      return {
+        headline,
+        detail: `The House and the Senate passed different versions of this ${noun}. The ${facts.conferenceAskedBy} has asked for a conference committee to settle the differences.`,
+      };
+    }
     return {
-      headline: "Passed House (with changes)",
-      detail: `The House passed an amended version of this ${typeInfo.label.toLowerCase()}. The Senate must now decide whether to accept the changes or request further negotiation.`,
-    };
-  }
-  if (currentStatus === "pass_back_senate") {
-    return {
-      headline: "Passed Senate (with changes)",
-      detail: `The Senate passed an amended version of this ${typeInfo.label.toLowerCase()}. The House must now decide whether to accept the changes or request further negotiation.`,
+      headline,
+      detail: `The ${last} passed an amended version of this ${noun}. The ${next} must now decide whether to accept the changes or request further negotiation.`,
     };
   }
 
@@ -498,55 +581,65 @@ export function getStatusExplanation(
   if (currentStatus === "prov_kill_cloturefailed") {
     return {
       headline: "Blocked by Filibuster",
-      detail:
-        "A cloture vote failed in the Senate, meaning debate could not be ended to move to a final vote. The bill is effectively stalled but could be brought up again.",
+      detail: `The Senate fell short of the votes needed to end debate on this ${noun}, so it couldn't come to a final vote. ${facts.ended ? "It didn't pass before that Congress ended." : "It is effectively stalled but could be brought up again."}`,
     };
   }
   if (currentStatus === "prov_kill_suspensionfailed") {
     return {
-      headline: "Suspension of Rules Failed",
-      detail:
-        "The House attempted to fast-track this bill under suspension of the rules, but the motion failed to get the required two-thirds majority. The bill could still be brought up under normal procedures.",
+      headline: "Fast-Track Vote Failed",
+      detail: `The House tried to pass this ${noun} through its fast-track process, which needs two-thirds of the vote, and fell short. ${facts.ended ? "It didn't pass before that Congress ended." : "It could still be brought up under normal procedures."}`,
     };
   }
   if (currentStatus === "prov_kill_pingpongfail") {
+    const what = facts.rejectedBy
+      ? `The ${facts.rejectedBy} voted down the ${facts.rejectedBy === "House" ? "Senate" : "House"}'s version of this ${noun}`
+      : `The House and the Senate passed different versions of this ${noun}, and one voted the other's down`;
     return {
-      headline: "Reconciliation Failed",
-      detail:
-        "The two chambers could not agree on a final version of this bill during the amendment exchange process.",
+      headline: facts.rejectedBy
+        ? `${facts.rejectedBy} Rejected Changes`
+        : "Changes Rejected",
+      detail: facts.ended
+        ? `${what}. They hadn't agreed on one when that Congress ended.`
+        : `${what}. The two chambers can still try to agree on another one.`,
     };
   }
   if (currentStatus === "prov_kill_veto") {
     return {
       headline: "Vetoed by the President",
-      detail:
-        "The President has vetoed this bill. Congress can attempt to override the veto with a two-thirds vote in both chambers.",
+      detail: facts.ended
+        ? `The President vetoed this ${noun}, and Congress didn't override the veto before it ended.`
+        : `The President has vetoed this ${noun}. Congress can attempt to override the veto with a two-thirds vote in both chambers.`,
     };
   }
 
   // Hard failures
-  if (currentStatus === "fail_originating_house") {
+  if (
+    currentStatus === "fail_originating_house" ||
+    currentStatus === "fail_originating_senate"
+  ) {
+    const chamber =
+      currentStatus === "fail_originating_house" ? "House" : "Senate";
+    if (facts.setAside) {
+      return {
+        headline: `${facts.setAside === "tabled" ? "Tabled" : "Set Aside"} in the ${chamber}`,
+        detail: `The ${chamber} set this ${noun} aside without a vote on the ${noun} itself, which ends it.`,
+      };
+    }
     return {
-      headline: "Failed in the House",
-      detail: "This bill was voted down in the House of Representatives.",
-    };
-  }
-  if (currentStatus === "fail_originating_senate") {
-    return {
-      headline: "Failed in the Senate",
-      detail: "This bill was voted down in the Senate.",
+      headline: `Failed in the ${chamber}`,
+      detail: `This ${noun} was voted down in the ${chamber === "House" ? "House of Representatives" : "Senate"}.`,
     };
   }
   if (currentStatus === "fail_second_house") {
     return {
       headline: "Failed in the House",
-      detail: `This ${typeInfo.label.toLowerCase()} passed the Senate but was voted down in the House of Representatives.`,
+      detail: `This ${noun} passed the Senate but was voted down in the House of Representatives.`,
     };
   }
   if (currentStatus === "fail_second_senate") {
     return {
       headline: "Failed in the Senate",
-      detail: `This ${typeInfo.label.toLowerCase()} passed the House but was voted down in the Senate.`,
+      detail: `This ${noun} passed the House but was voted down in the Senate.`,
     };
   }
 
@@ -554,15 +647,13 @@ export function getStatusExplanation(
   if (currentStatus === "vetoed_pocket") {
     return {
       headline: "Pocket Vetoed",
-      detail:
-        "The President did not sign this bill and Congress adjourned within 10 days, resulting in a pocket veto. A pocket veto cannot be overridden.",
+      detail: `The President did not sign this ${noun} and Congress adjourned within 10 days, resulting in a pocket veto. A pocket veto cannot be overridden.`,
     };
   }
   if (currentStatus.startsWith("vetoed_override_fail_")) {
     return {
       headline: "Veto Override Failed",
-      detail:
-        "The President vetoed this bill, and Congress attempted to override the veto but failed to achieve the required two-thirds majority.",
+      detail: `The President vetoed this ${noun}, and Congress attempted to override the veto but failed to achieve the required two-thirds majority.`,
     };
   }
 
@@ -571,446 +662,36 @@ export function getStatusExplanation(
     headline: currentStatus
       .replace(/_/g, " ")
       .replace(/\b\w/g, (c) => c.toUpperCase()),
-    detail: `This ${typeInfo.label.toLowerCase()} is currently in the legislative process.`,
+    detail: `This ${noun} is currently in the legislative process.`,
   };
 }
 
-// ─── Dynamic Journey from Real Actions ──────────────────────────────
-
-interface ActionRecord {
-  actionDate: Date;
-  chamber: string | null;
-  text: string;
-  actionType: string | null;
-}
-
-interface VersionRecord {
-  versionCode: string;
-  versionType: string;
-  versionDate: Date;
-  changeSummary: string | null;
-  isSubstantive: boolean;
-}
-
-interface Milestone {
-  label: string;
-  description: string;
-  date: Date;
-  detail?: string;
-  /** Used to match version changeSummaries to action milestones */
-  milestoneType?: "introduced" | "committee" | "passage" | "signed" | "vetoed";
-  chamber?: string;
+/** What happens to a bill once both chambers have agreed on it. */
+function nextWithPresident(facts: StatusFacts): string {
+  if (facts.ended) return "It didn't become law.";
+  if (facts.presentedOn === undefined) {
+    return "From there it goes to the President, to be signed into law or vetoed.";
+  }
+  if (facts.presentedOn === null) {
+    return "It goes to the President next, to be signed into law or vetoed.";
+  }
+  const arrived = `It reached the President on ${formatJourneyDate(facts.presentedOn, "long")}.`;
+  const lastDay = formatJourneyDate(lastDayToSign(facts.presentedOn), "long");
+  return facts.overdue
+    ? `${arrived} The deadline to sign or veto it was ${lastDay}, and we don't have the outcome yet.`
+    : `${arrived} The President has until ${lastDay}, to sign or veto it. With neither, it becomes law unless Congress has adjourned.`;
 }
 
 /**
- * Map version codes to the action milestone they correspond to.
- * RS = committee report in Senate, ES = Senate passage, EAH = House amendment, etc.
+ * The President's last day to sign or veto a bill that arrived on `presentedOn`
+ * ("YYYY-MM-DD"): the tenth after it, not counting Sundays (Constitution,
+ * Article I, Section 7). Holidays count.
  */
-const VERSION_TO_MILESTONE: Record<
-  string,
-  { type: Milestone["milestoneType"]; chamber: string }
-> = {
-  // Committee reports
-  rh: { type: "committee", chamber: "House" },
-  rs: { type: "committee", chamber: "Senate" },
-  // Chamber passage (engrossed = passed with floor amendments)
-  eh: { type: "passage", chamber: "House" },
-  es: { type: "passage", chamber: "Senate" },
-  cph: { type: "passage", chamber: "House" },
-  cps: { type: "passage", chamber: "Senate" },
-  // Cross-chamber amendments (EAH = House amended a Senate bill, etc.)
-  eah: { type: "passage", chamber: "House" },
-  eas: { type: "passage", chamber: "Senate" },
-  // Enrolled = final text, attach to signing or last passage
-  enr: { type: "signed", chamber: "Congress" },
-};
-
-/**
- * Extract key milestones from raw BillAction records.
- */
-function extractActionMilestones(actions: ActionRecord[]): Milestone[] {
-  const milestones: Milestone[] = [];
-  const sorted = [...actions].sort(
-    (a, b) => a.actionDate.getTime() - b.actionDate.getTime(),
-  );
-
-  // Track which chambers have had a passage milestone recorded
-  const passedChambers = new Set<string>();
-  let hasIntro = false;
-  let hasSigned = false;
-
-  for (const action of sorted) {
-    const text = action.text;
-    const type = action.actionType;
-    const chamber = action.chamber;
-
-    // Introduction — first IntroReferral action (text may not say "introduced")
-    if (type === "IntroReferral" && !hasIntro && chamber) {
-      hasIntro = true;
-      milestones.push({
-        label: `Introduced in ${chamber}`,
-        description: `Filed in the ${chamber}`,
-        date: action.actionDate,
-        milestoneType: "introduced",
-        chamber,
-      });
-      continue;
-    }
-
-    // Committee reported
-    if (
-      type === "Committee" &&
-      /reported/i.test(text) &&
-      !/referred/i.test(text)
-    ) {
-      if (!milestones.some((m) => m.milestoneType === "committee")) {
-        milestones.push({
-          label: "Reported by Committee",
-          description:
-            "A committee reviewed this bill and advanced it for full consideration",
-          date: action.actionDate,
-          milestoneType: "committee",
-          chamber: chamber || undefined,
-        });
-      }
-      continue;
-    }
-
-    // Chamber passage
-    if (type === "Floor" && /passed|agreed to/i.test(text) && chamber) {
-      if (!passedChambers.has(chamber)) {
-        passedChambers.add(chamber);
-        milestones.push({
-          label: `Passed ${chamber}`,
-          description: `Approved by the ${chamber}`,
-          date: action.actionDate,
-          milestoneType: "passage",
-          chamber,
-        });
-      }
-      continue;
-    }
-
-    // Became law. Congress.gov emits two separate rows for enactment —
-    // "Became Public Law No: …" and "Signed by President." — both match
-    // the regex, so dedup on the first one. "BecameLaw" is the GovTrack
-    // action type; Congress.gov uses "President" plus the text we match
-    // below (and also uses "President" for vetoes, so we don't match on
-    // type alone).
-    if (
-      !hasSigned &&
-      (type === "BecameLaw" ||
-        /became public law|signed by president/i.test(text))
-    ) {
-      hasSigned = true;
-      milestones.push({
-        label: "Signed into Law",
-        description: "Signed by the President",
-        date: action.actionDate,
-        milestoneType: "signed",
-      });
-      continue;
-    }
-
-    // Vetoed
-    if (type === "Veto" || /vetoed/i.test(text)) {
-      milestones.push({
-        label: "Vetoed",
-        description: "Vetoed by the President",
-        date: action.actionDate,
-        milestoneType: "vetoed",
-      });
-      continue;
-    }
+export function lastDayToSign(presentedOn: string): string {
+  const day = new Date(`${presentedOn}T00:00:00Z`);
+  for (let left = 10; left > 0; ) {
+    day.setUTCDate(day.getUTCDate() + 1);
+    if (day.getUTCDay() !== 0) left--;
   }
-
-  return milestones;
-}
-
-/**
- * Attach version changeSummaries to their corresponding action milestones.
- * Version texts are produced BY legislative actions (committee markup → RS,
- * floor passage → ES, cross-chamber amendment → EAH), so they should
- * enrich the action milestone rather than appear as separate steps.
- *
- * If a version has no matching action milestone (orphaned), it becomes
- * a standalone milestone.
- */
-function attachVersionDetails(
-  milestones: Milestone[],
-  versions: VersionRecord[],
-): Milestone[] {
-  const result = [...milestones];
-
-  for (const v of versions) {
-    const code = v.versionCode.toLowerCase();
-    // Skip intro versions and procedural versions
-    if (code === "ih" || code === "is") continue;
-    if (!v.isSubstantive || !v.changeSummary) continue;
-    if (v.changeSummary === "Initial version of the bill as introduced.")
-      continue;
-
-    const mapping = VERSION_TO_MILESTONE[code];
-    if (!mapping) continue;
-
-    // Find the matching action milestone
-    const match = result.find((m) => {
-      if (!m.milestoneType) return false;
-      // For passage milestones, match by type AND chamber
-      if (mapping.type === "passage") {
-        return m.milestoneType === "passage" && m.chamber === mapping.chamber;
-      }
-      // For committee, match by type (chamber doesn't always align perfectly)
-      if (mapping.type === "committee") {
-        return m.milestoneType === "committee";
-      }
-      // For signed/enrolled, match by type
-      return m.milestoneType === mapping.type;
-    });
-
-    if (match) {
-      // Fold the changeSummary into the existing milestone
-      match.detail = v.changeSummary;
-      // If there were cross-chamber amendments, note it in the label
-      if (
-        (code === "eah" || code === "eas") &&
-        !match.label.includes("with changes")
-      ) {
-        match.label = `${match.label} (with changes)`;
-        match.description = `The ${mapping.chamber} passed an amended version`;
-      }
-    } else {
-      // Orphaned version — no matching action. Show as standalone.
-      const chamber = mapping.chamber;
-      result.push({
-        label: `Amended in ${chamber}`,
-        description: v.versionType,
-        date: v.versionDate,
-        detail: v.changeSummary,
-      });
-    }
-  }
-
-  // Re-sort after potential insertions
-  result.sort((a, b) => a.date.getTime() - b.date.getTime());
-  return result;
-}
-
-/**
- * Given the bill's currentStatus and type, return the "current" and
- * "upcoming" steps that haven't happened yet.
- */
-function getFutureSteps(
-  billType: string,
-  currentStatus: string,
-  completedLabels: Set<string>,
-): JourneyStep[] {
-  const origin = getOriginChamber(billType);
-  const other = getOtherChamber(billType);
-  const isEnacted = currentStatus.startsWith("enacted_");
-  const isFailed =
-    currentStatus.startsWith("fail_") ||
-    currentStatus.startsWith("prov_kill_") ||
-    currentStatus.startsWith("vetoed_");
-
-  // Enacted or failed — no future steps
-  if (isEnacted || isFailed) return [];
-
-  const steps: JourneyStep[] = [];
-
-  // Determine what the "current" step is based on status
-  let currentLabel: string | null = null;
-  let currentDescription = "";
-
-  if (currentStatus === "introduced" || currentStatus === "reported") {
-    if (!completedLabels.has(`Passed ${origin}`)) {
-      currentLabel = `${origin} vote`;
-      currentDescription = `Awaiting a vote in the ${origin}`;
-    } else if (!completedLabels.has(`Passed ${other}`)) {
-      currentLabel = `${other} consideration`;
-      currentDescription = `Being considered by the ${other}`;
-    }
-  } else if (currentStatus === "pass_over_house") {
-    if (!completedLabels.has("Passed Senate")) {
-      currentLabel = "Senate consideration";
-      currentDescription = "Being considered by the Senate";
-    }
-  } else if (currentStatus === "pass_over_senate") {
-    if (!completedLabels.has("Passed House")) {
-      currentLabel = "House consideration";
-      currentDescription = "Being considered by the House";
-    }
-  } else if (currentStatus === "pass_back_house") {
-    currentLabel = "Senate vote on changes";
-    currentDescription = "The Senate must vote on the House's amended version";
-  } else if (currentStatus === "pass_back_senate") {
-    currentLabel = "House vote on changes";
-    currentDescription = "The House must vote on the Senate's amended version";
-  } else if (
-    currentStatus === "passed_bill" ||
-    currentStatus.startsWith("conference_")
-  ) {
-    currentLabel = "Presidential signature";
-    currentDescription = "Awaiting the President's signature";
-  }
-
-  if (currentLabel) {
-    steps.push({
-      label: currentLabel,
-      description: currentDescription,
-      status: "current",
-    });
-  }
-
-  // Terminal step
-  if (isSimpleResolution(billType)) {
-    if (!completedLabels.has(`Passed ${origin}`)) {
-      steps.push({
-        label: `Passed ${origin}`,
-        description: `Adopted by the ${origin}`,
-        status: "upcoming",
-      });
-    }
-  } else if (isConcurrentResolution(billType)) {
-    // No "Became Law" for concurrent resolutions
-  } else {
-    // Bills and joint resolutions
-    if (!completedLabels.has("Signed into Law")) {
-      steps.push({
-        label: "Become Law",
-        description: "Signed by the President",
-        status: "upcoming",
-      });
-    }
-  }
-
-  return steps;
-}
-
-/**
- * Build a dynamic legislative journey from real bill actions and text versions.
- *
- * Version changeSummaries are folded into their corresponding action milestones
- * (e.g., the EAH version summary enriches the "Passed House" milestone rather
- * than appearing as a separate "Major changes" step).
- *
- * Falls back to the static getJourneySteps() if no actions are available.
- */
-/**
- * Derive the effective status from real actions + versions.
- *
- * The DB `currentStatus` can be wrong (e.g. `passed_bill` when the House
- * passed with amendments and the Senate hasn't voted on those changes yet).
- * This function detects that case by looking at whether the last milestone
- * is a cross-chamber amendment ("with changes") and corrects the status.
- *
- * Returns the original status when no correction is needed, or when there
- * are no actions to analyze.
- */
-export function getEffectiveStatus(
-  billType: string,
-  currentStatus: string,
-  actions: ActionRecord[],
-  textVersions: VersionRecord[],
-): string {
-  if (actions.length === 0) return currentStatus;
-
-  const isFailed =
-    currentStatus.startsWith("fail_") ||
-    currentStatus.startsWith("prov_kill_") ||
-    currentStatus.startsWith("vetoed_");
-  if (isFailed || currentStatus.startsWith("enacted_")) return currentStatus;
-
-  const actionMilestones = extractActionMilestones(actions);
-  const enrichedMilestones = attachVersionDetails(
-    actionMilestones,
-    textVersions,
-  );
-  const lastMilestone = enrichedMilestones[enrichedMilestones.length - 1];
-
-  // Self-heal when the DB's currentStatus lags behind ingested actions —
-  // if any action shows the bill was signed, treat it as enacted so the
-  // badge doesn't say "awaiting the President's signature" while the
-  // timeline already shows "Signed into Law".
-  if (enrichedMilestones.some((m) => m.milestoneType === "signed")) {
-    return "enacted_signed";
-  }
-
-  if (lastMilestone?.label.includes("(with changes)")) {
-    if (lastMilestone.chamber === "House") return "pass_back_house";
-    if (lastMilestone.chamber === "Senate") return "pass_back_senate";
-  }
-
-  return currentStatus;
-}
-
-export function buildDynamicJourney(
-  billType: string,
-  currentStatus: string,
-  actions: ActionRecord[],
-  textVersions: VersionRecord[],
-  effectiveStatus?: string,
-): JourneyStep[] {
-  const status =
-    effectiveStatus ??
-    getEffectiveStatus(billType, currentStatus, actions, textVersions);
-  const staticJourney = getJourneySteps(billType, status);
-
-  if (actions.length === 0) {
-    return staticJourney;
-  }
-
-  // Extract milestones from actions, then attach version details
-  const actionMilestones = extractActionMilestones(actions);
-  const enrichedMilestones = attachVersionDetails(
-    actionMilestones,
-    textVersions,
-  );
-
-  // Convert to JourneySteps (all completed — they happened)
-  const isFailed =
-    status.startsWith("fail_") ||
-    status.startsWith("prov_kill_") ||
-    status.startsWith("vetoed_");
-
-  const completedSteps: JourneyStep[] = enrichedMilestones.map((m, i) => {
-    const isLastAndFailed = isFailed && i === enrichedMilestones.length - 1;
-    return {
-      label: m.label,
-      description: m.description,
-      status: isLastAndFailed ? "failed" : "completed",
-      date: m.date.toISOString(),
-      detail: m.detail,
-    };
-  });
-
-  // Build set of completed labels for future step logic
-  const completedLabels = new Set(enrichedMilestones.map((m) => m.label));
-
-  // Add current + upcoming steps
-  const futureSteps = isFailed
-    ? []
-    : getFutureSteps(billType, status, completedLabels);
-
-  const dynamicJourney = [...completedSteps, ...futureSteps];
-
-  // If actions are incomplete (e.g. only intro was synced but the bill is
-  // enacted), the dynamic journey will have fewer steps than the bill's
-  // core milestones and look broken. Fall back to the static journey in
-  // that case. The threshold is the pre-six-stop milestone count (intro,
-  // pass origin, pass other, law) — NOT staticJourney.length, because a
-  // legitimate dynamic journey may skip the committee stop (e.g. a bill
-  // brought straight to the floor) and must not be discarded for it.
-  const minExpectedSteps = isSimpleResolution(billType)
-    ? 2
-    : isConcurrentResolution(billType)
-      ? 3
-      : 4;
-  if (
-    dynamicJourney.length < Math.min(minExpectedSteps, staticJourney.length)
-  ) {
-    return staticJourney;
-  }
-
-  return dynamicJourney;
+  return day.toISOString().slice(0, 10);
 }

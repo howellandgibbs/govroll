@@ -39,8 +39,8 @@ import { voteCastAt } from "@/lib/vote-time";
  *      (unreliable) schedule as the outside backstop.
  *
  *   5. The site showing the wrong thing even though every job ran: a bill
- *      whose chamber passed it in a recorded vote still shows an earlier
- *      status a day later. That's the outcome the whole pipeline exists for,
+ *      whose chamber voted on it a day ago still shows an earlier status.
+ *      That's the outcome the whole pipeline exists for,
  *      checked directly instead of inferred from cursors (the H.R. 185 miss on
  *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours). Most
  *      bills move without a recorded vote, by voice vote, unanimous consent or
@@ -409,8 +409,7 @@ export function evaluateCronBudget(
 // The outcome: bill status after a passing vote.
 // ---------------------------------------------------------------------------
 
-/** Statuses a passing passage vote should move a bill past. The same list as
- *  backfill-bill-actions' priority pass, which is what heals them. */
+/** Statuses a passing passage vote should move a bill past. */
 export const PRE_PASSAGE_STATUSES = [
   "introduced",
   "reported",
@@ -438,8 +437,9 @@ export const STATUS_LAG_HOURS = 24;
  *  and without the bound one anomaly would page forever. */
 export const STATUS_LAG_LOOKBACK_DAYS = 14;
 
-/** One roll call on a bill whose status is in PRE_PASSAGE_STATUSES and older
- *  than the vote, with its tally. */
+/** One roll call on a bill's passage that its status may not reflect, with its
+ *  tally: either the actions we've stored don't mention it, or the status is
+ *  in PRE_PASSAGE_STATUSES and older than the vote. */
 export interface PassageVoteSignal {
   billId: string;
   currentStatus: string;
@@ -451,6 +451,9 @@ export interface PassageVoteSignal {
   votedAt: Date;
   yea: number;
   nay: number;
+  /** The bill's stored actions don't mention this vote, so whatever it did to
+   *  the bill isn't on its page. */
+  unread: boolean;
 }
 
 /**
@@ -470,10 +473,12 @@ export function rollCallPassed(
 }
 
 /**
- * One breach listing the bills whose chamber passed them in a recorded vote
- * more than STATUS_LAG_HOURS ago (within the lookback) but whose status still
- * predates that vote. Failed votes are ignored: a failed suspension leaves the
- * status where it was, correctly.
+ * One breach listing the bills with a recorded vote on passage more than
+ * STATUS_LAG_HOURS ago (within the lookback) that their status doesn't show.
+ *
+ * A vote we haven't read counts however it went: a defeat changes the status
+ * too. One we have read counts only if it passed and the status is still an
+ * earlier one, which means reconcileStatus didn't understand the action.
  */
 export function evaluateBillStatusLag(
   now: Date,
@@ -486,7 +491,7 @@ export function evaluateBillStatusLag(
     const castAt = voteCastAt(v.votedAt);
     const t = castAt.getTime();
     if (t < oldest || t > dueBy) continue;
-    if (!rollCallPassed(v.category, v.yea, v.nay)) continue;
+    if (!v.unread && !rollCallPassed(v.category, v.yea, v.nay)) continue;
     const seen = latestByBill.get(v.billId);
     if (!seen || seen.castAt.getTime() < t)
       latestByBill.set(v.billId, { ...v, castAt });
@@ -512,7 +517,7 @@ export function evaluateBillStatusLag(
   return [
     {
       pipeline: "bill-status",
-      detail: `${n} bill${n === 1 ? "" : "s"} still show${n === 1 ? "s" : ""} an earlier status more than ${STATUS_LAG_HOURS}h after a passing vote: ${named.join(", ")} — backfill-bill-actions isn't reaching ${n === 1 ? "it" : "them"}, Congress.gov hasn't listed the action yet, or reconcileStatus can't read it`,
+      detail: `${n} bill${n === 1 ? "" : "s"} still show${n === 1 ? "s" : ""} an earlier status more than ${STATUS_LAG_HOURS}h after a vote on passage: ${named.join(", ")} — backfill-bill-actions isn't reaching ${n === 1 ? "it" : "them"}, Congress.gov hasn't listed the action yet, or reconcileStatus can't read it`,
     },
   ];
 }
@@ -624,10 +629,14 @@ export interface BillContentSignal {
  * the hour. Nothing records when we wrote the status, so this counts from the
  * last time we read the bill's actions, if that's later. That can only be the
  * moment we learned or a later look, so it may page late but never early.
+ *
+ * `recheckedAt` is when lib/recheck-bill-statuses last ran. It changes a status
+ * without reading anything, so it counts as a moment we may have learned.
  */
 export function evaluateBillContentLag(
   now: Date,
   bills: readonly BillContentSignal[],
+  recheckedAt: Date | null = null,
 ): HealthBreach[] {
   const oldest = now.getTime() - CONTENT_LAG_LOOKBACK_DAYS * MS_PER_DAY;
   const dueBy = now.getTime() - CONTENT_LAG_HOURS * MS_PER_HOUR;
@@ -637,6 +646,7 @@ export function evaluateBillContentLag(
       const learnedAt = Math.max(
         changedAt,
         b.lastActionRefreshAt?.getTime() ?? 0,
+        recheckedAt?.getTime() ?? 0,
       );
       if (changedAt < oldest || learnedAt > dueBy) return false;
       return b.contentReadAt === null || b.contentReadAt.getTime() < changedAt;

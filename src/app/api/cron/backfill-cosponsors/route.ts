@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
+import { Prisma } from "@/generated/prisma/client";
 import { timingSafeEqualStr } from "@/lib/timing-safe-equal";
 import { prisma } from "@/lib/prisma";
 import { backfillCosponsors } from "@/scripts/backfill-cosponsors";
 import { isQuotaError } from "@/lib/congress-api";
 import { reportError } from "@/lib/error-reporting";
+import { oldestFollowedCongress } from "@/lib/stale-bill-content";
 
 /**
  * GET /api/cron/backfill-cosponsors
@@ -63,17 +65,32 @@ export async function GET(request: Request) {
   // earlier `cosponsors: { none: {} }` filter trapped bills that received
   // even one row, so mid-pagination interruptions or the old 250-limit bug
   // left ~126 live bills permanently stuck. Raw SQL lets us compare counts.
-  const batch = await prisma.$queryRaw<Array<{ billId: string }>>`
-    SELECT b."billId"
+  //
+  // A measure can fail the day it's filed, as H.Res. 888 did, and is dead before
+  // we have read who its cosponsors are. That gets one read.
+  const lacksCosponsors = Prisma.sql`
     FROM "Bill" b
     LEFT JOIN (
       SELECT "billId", COUNT(*)::int AS actual
       FROM "BillCosponsor"
       GROUP BY "billId"
     ) bc ON bc."billId" = b.id
-    WHERE b."momentumTier" = ANY(${tiers}::text[])
-      AND b."cosponsorCount" > 0
-      AND COALESCE(bc.actual, 0) < b."cosponsorCount"
+    WHERE b."cosponsorCount" > 0
+      AND (
+        (
+          b."momentumTier" = ANY(${tiers}::text[])
+          AND COALESCE(bc.actual, 0) < b."cosponsorCount"
+        )
+        OR (
+          b."currentStatus" LIKE 'fail%'
+          AND b."congressNumber" >= ${oldestFollowedCongress()}
+          AND bc.actual IS NULL
+        )
+      )
+  `;
+  const batch = await prisma.$queryRaw<Array<{ billId: string }>>`
+    SELECT b."billId"
+    ${lacksCosponsors}
     ORDER BY b."currentStatusDate" DESC
     LIMIT ${limit}
   `;
@@ -114,15 +131,7 @@ export async function GET(request: Request) {
 
   const remainingRows = await prisma.$queryRaw<Array<{ n: bigint }>>`
     SELECT COUNT(*)::bigint AS n
-    FROM "Bill" b
-    LEFT JOIN (
-      SELECT "billId", COUNT(*)::int AS actual
-      FROM "BillCosponsor"
-      GROUP BY "billId"
-    ) bc ON bc."billId" = b.id
-    WHERE b."momentumTier" = ANY(${tiers}::text[])
-      AND b."cosponsorCount" > 0
-      AND COALESCE(bc.actual, 0) < b."cosponsorCount"
+    ${lacksCosponsors}
   `;
   const remaining = Number(remainingRows[0]?.n ?? 0);
 

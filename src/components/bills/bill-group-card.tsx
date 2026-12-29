@@ -8,6 +8,7 @@ import { formatBillNumber } from "@/lib/bill-grouping";
 import { billHref } from "@/lib/bills/url";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { formatJourneyDate } from "@/lib/bill-helpers";
+import { statusLabel } from "@/lib/bill-status-labels";
 import { MiniRoute, voteChipStyle } from "./bill-card";
 
 // Swaps the chevron for a spinner while this specific sub-row's Link is
@@ -37,29 +38,6 @@ function SubRowNavIndicator() {
       <polyline points="9 18 15 12 9 6" />
     </svg>
   );
-}
-
-function statusLabel(status: string): string {
-  if (status.startsWith("enacted_")) return "Enacted";
-  if (
-    status === "passed_bill" ||
-    status.startsWith("conference_") ||
-    status === "passed_simpleres" ||
-    status === "passed_concurrentres"
-  )
-    return "Passed";
-  if (status.startsWith("pass_over_") || status.startsWith("pass_back_"))
-    return "In Progress";
-  if (status.startsWith("prov_kill_") && status !== "prov_kill_veto")
-    return "Stalled";
-  if (
-    status.startsWith("fail_") ||
-    status.startsWith("vetoed_") ||
-    status === "prov_kill_veto"
-  )
-    return "Failed";
-  if (status === "reported") return "In Committee";
-  return "Introduced";
 }
 
 export function BillGroupCard({

@@ -3,7 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { parseBillPath, billIdentifierFor } from "@/lib/bills/url";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { formatBillNumber } from "@/lib/bill-grouping";
-import { getStatusExplanation } from "@/lib/bill-helpers";
+import { getBillStage } from "@/lib/bill-stage";
 import { formatOrdinal } from "@/lib/parse-bill-citation";
 
 export const alt = "Govroll bill share";
@@ -129,6 +129,15 @@ export default async function OgImage({ params }: { params: Params }) {
           billType: true,
           congressNumber: true,
           currentStatus: true,
+          latestActionDate: true,
+          actions: {
+            select: {
+              actionDate: true,
+              chamber: true,
+              text: true,
+              actionType: true,
+            },
+          },
           title: true,
           popularTitle: true,
           shortTitle: true,
@@ -163,10 +172,7 @@ export default async function OgImage({ params }: { params: Params }) {
   const citation = bill.congressNumber
     ? `${identifier} · ${formatOrdinal(bill.congressNumber)} Congress`
     : identifier;
-  const statusLabel = getStatusExplanation(
-    bill.billType,
-    bill.currentStatus,
-  ).headline;
+  const statusLabel = getBillStage(bill, bill.actions, []).explanation.headline;
 
   return new ImageResponse(
     <div

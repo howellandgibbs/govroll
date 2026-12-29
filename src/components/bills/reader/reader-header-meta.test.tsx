@@ -40,6 +40,8 @@ function makeBill(overrides: Partial<ReaderBillMeta> = {}): ReaderBillMeta {
     headline: "Victims' VOICES Act",
     billType: "senate_bill",
     currentStatus: "enacted_signed",
+    statusHeadline: "Signed into law",
+    statusDetail: "The President has signed this bill.",
     sponsor: "Sen. Cornyn, John [R-TX]",
     displayNumber: "S. 3706",
     congressLabel: "118th",
@@ -145,6 +147,8 @@ describe("<ReaderHeaderMeta> — visible meta for an enacted bill", () => {
       <ReaderHeaderMeta
         bill={makeBill({
           currentStatus: "introduced",
+          statusHeadline: "Introduced in the House",
+          statusDetail: "This bill was introduced in the House.",
           billType: "house_bill",
           displayNumber: "H.R. 1234",
         })}
@@ -158,7 +162,11 @@ describe("<ReaderHeaderMeta> — visible meta for an enacted bill", () => {
     // "Introduced in the House" is the canonical headline for a
     // just-introduced House bill — the pill must reflect that, not
     // whatever the version metadata happens to say.
-    expect(screen.getByText(/Introduced in the House/)).toBeInTheDocument();
+    const pill = screen.getByText("Introduced in the House");
+    expect(pill).toHaveAttribute(
+      "title",
+      "This bill was introduced in the House.",
+    );
   });
 
   it("renders the version picker when multiple substantive versions exist", () => {

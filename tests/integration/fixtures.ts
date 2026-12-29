@@ -23,6 +23,7 @@ export async function seedBill(
     momentumScore: number;
     sponsor: string;
     sponsorBioguideId: string;
+    cosponsorCount: number;
     displayTitle: string;
     shortText: string;
     fullText: string;

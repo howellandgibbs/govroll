@@ -286,7 +286,7 @@ describe("GET /api/cron/ingest-health", () => {
     });
   });
 
-  describe("bill status after a passing vote", () => {
+  describe("bill status after a vote on passage", () => {
     async function rollCall(
       billId: number,
       opts: { yea: number; nay: number; hoursAgo: number; category?: string },
@@ -349,6 +349,15 @@ describe("GET /api/cron/ingest-health", () => {
       expect(body.healthy).toBe(true);
     });
 
+    /** The vote's row in the bill's actions, as Congress.gov words it. */
+    const storeAction = (billId: number, text: string, hoursAgo = 30) => {
+      const day = new Date(Date.now() - hoursAgo * 3_600_000);
+      day.setUTCHours(0, 0, 0, 0);
+      return getTestPrisma().billAction.create({
+        data: { billId, actionDate: day, text, actionType: "Floor" },
+      });
+    };
+
     it("stays healthy once the status caught up", async () => {
       await seedFreshCursors();
       const bill = await seedQuietBill({
@@ -356,12 +365,16 @@ describe("GET /api/cron/ingest-health", () => {
         currentStatusDate: new Date(Date.now() - 30 * 3_600_000),
       });
       await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 30 });
+      await storeAction(
+        bill.id,
+        "On passage Passed by the Yeas and Nays: 5 - 1 (Roll no. 333).",
+      );
 
       const body = await (await invokeCron(GET)).json();
       expect(body.healthy).toBe(true);
     });
 
-    it("stays healthy when the vote failed", async () => {
+    it("stays healthy when the vote failed and we've read it", async () => {
       await seedFreshCursors();
       const bill = await seedQuietBill();
       await rollCall(bill.id, {
@@ -370,9 +383,30 @@ describe("GET /api/cron/ingest-health", () => {
         hoursAgo: 30,
         category: "passage_suspension",
       });
+      const text =
+        "On motion to suspend the rules and pass the bill Failed by the Yeas and Nays: (2/3 required): 3 - 2 (Roll no.";
+
+      // Roll 33 isn't roll 333, and neither is the vote on another day.
+      await storeAction(bill.id, `${text} 33).`);
+      await storeAction(bill.id, `${text} 333).`, 24 * 9);
+      const before = await (await invokeCron(GET)).json();
+      expect(before.healthy).toBe(false);
+      expect(before.breaches[0].pipeline).toBe("bill-status");
+
+      await storeAction(bill.id, `${text} 333).`);
+      const after = await (await invokeCron(GET)).json();
+      expect(after.healthy).toBe(true);
+    });
+
+    it("flags a status we read and didn't understand", async () => {
+      await seedFreshCursors();
+      const bill = await seedQuietBill();
+      await rollCall(bill.id, { yea: 5, nay: 1, hoursAgo: 30 });
+      await storeAction(bill.id, "The House did the thing (Roll no. 333).");
 
       const body = await (await invokeCron(GET)).json();
-      expect(body.healthy).toBe(true);
+      expect(body.healthy).toBe(false);
+      expect(body.breaches[0].pipeline).toBe("bill-status");
     });
   });
 

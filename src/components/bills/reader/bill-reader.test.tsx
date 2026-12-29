@@ -79,6 +79,8 @@ const BILL: ReaderBillMeta = {
   headline: "Test Act",
   billType: "senate_bill",
   currentStatus: "introduced",
+  statusHeadline: "Introduced in the Senate",
+  statusDetail: "This bill was introduced in the Senate.",
   sponsor: null,
   displayNumber: "S. 1",
   congressLabel: "119th",
