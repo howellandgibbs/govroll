@@ -109,9 +109,11 @@ sapphire, never topic-coloured.
 ## Votes
 
 - Chips: `YES` on maya, `NO` on flame — ink text, the word is **mandatory**
-  (maya/flame differ only in hue, 1.56:1). `NOT VOTING` / `NO RECORD` in a
-  dashed hollow frame — different states: not voting = member absent from a
-  recorded vote; no record = no per-member vote exists.
+  (maya/flame differ only in hue, 1.56:1). `NOT VOTING` / `NO VOTE ON RECORD` /
+  `NO RECORD` in a dashed hollow frame — different states: not voting = member
+  absent from a recorded vote; no vote on record = the chamber held a recorded
+  vote and we have nothing from this member, usually because they weren't in
+  Congress yet; no record = no per-member vote exists.
 - Tallies: stacked maya/flame/blank bar with 1px ink separators + a key. Not
   voting occupies its true width — an absence is part of the record.
 - Never sort/rank members by vote colour; order follows the roll call.

@@ -3,6 +3,7 @@ import dayjs from "dayjs";
 import { parseStringPromise } from "xml2js";
 import { BillXmlParser, type ParsedChunk } from "./bill-xml-parser";
 import { reportError } from "./error-reporting";
+import { toBillId } from "./parse-bill-id";
 
 const CONGRESS_API_KEY = process.env.CONGRESS_DOT_GOV_API_KEY || "DEMO_KEY";
 
@@ -359,6 +360,32 @@ async function fetchAllPages<T>(
   return collected;
 }
 
+/** The first Congress whose bills Congress.gov has in full (1973–74). */
+export const FIRST_LAW_CONGRESS = 93;
+
+/**
+ * The billIds of every bill of a Congress that became law, public or private,
+ * from Congress.gov's own list.
+ */
+export async function fetchLawBillIds(
+  congress: number,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const laws = await fetchAllPages<{ type?: unknown; number?: unknown }>(
+    `/law/${congress}`,
+    "bills",
+    signal,
+  );
+  return (laws ?? []).flatMap(({ type, number }) => {
+    const id =
+      typeof type === "string" &&
+      (typeof number === "string" || typeof number === "number")
+        ? toBillId(type, number, congress)
+        : null;
+    return id ? [id] : [];
+  });
+}
+
 /**
  * Fetch the official title for a bill from Congress.gov.
  * Used to cross-check titles against GovTrack, which has been observed
@@ -654,12 +681,15 @@ async function fetchBillSummary(
     }> = res.data?.summaries ?? [];
     if (summaries.length === 0) return null;
 
-    // Pick the most recent summary by updateDate (falls back to actionDate).
-    const sorted = [...summaries].sort((a, b) => {
-      const aDate = a.updateDate || a.actionDate || "";
-      const bDate = b.updateDate || b.actionDate || "";
-      return bDate.localeCompare(aDate);
-    });
+    // Each summary describes one version of the bill, dated by the action that
+    // produced it, so the latest action is the bill as it stands. updateDate is
+    // when the Library of Congress last edited the summary, and it does go back
+    // to the ones for old versions.
+    const sorted = [...summaries].sort(
+      (a, b) =>
+        (b.actionDate ?? "").localeCompare(a.actionDate ?? "") ||
+        (b.updateDate ?? "").localeCompare(a.updateDate ?? ""),
+    );
     const latest = sorted[0];
     if (!latest.text) return null;
 
@@ -691,6 +721,8 @@ export interface CongressListBill {
   updateDate: string;
   latestAction?: { actionDate?: string; text?: string };
   url?: string;
+  /** Only `fetchBillRecord` has it; the list omits it. */
+  introducedDate?: string;
 }
 
 /**
@@ -742,32 +774,32 @@ export async function fetchCongressBillsByUpdate(params: {
 }
 
 /**
- * Lean fetch — returns just `introducedDate` from Congress.gov's
- * `/bill/{congress}/{type}/{number}` endpoint. The list endpoint we use
- * for ingestion (`fetchCongressBillsByUpdate`) omits introducedDate; we
- * need it on the CREATE path to satisfy the NOT NULL column on Bill.
+ * One bill from Congress.gov's `/bill/{congress}/{type}/{number}` endpoint. It
+ * has what the list endpoint we use for ingestion
+ * (`fetchCongressBillsByUpdate`) does, and `introducedDate`, which the list
+ * omits; we need it on the CREATE path to satisfy the NOT NULL column on Bill.
  *
- * Returns `null` on missing field or network error so callers can fall
- * back to a reasonable substitute (e.g. latestAction.actionDate) rather
- * than failing the whole ingest run.
+ * Returns `null` if Congress.gov has no such bill, and throws if it couldn't
+ * say.
  */
-export async function fetchBillIntroducedDate(
+export async function fetchBillRecord(
   congress: number,
   apiBillType: string,
   billNumber: number,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<Partial<CongressListBill> | null> {
   try {
     const res = await withRetry(() =>
       congressApiClient.get(`/bill/${congress}/${apiBillType}/${billNumber}`, {
         signal,
       }),
     );
-    const v = res.data?.bill?.introducedDate;
-    return typeof v === "string" && v.length > 0 ? v : null;
+    return res.data?.bill ?? null;
   } catch (error: unknown) {
-    if (isQuotaError(error)) throw error;
-    return null;
+    if (axios.isAxiosError(error) && error.response?.status === 404) {
+      return null;
+    }
+    throw error;
   }
 }
 

@@ -85,7 +85,9 @@ export function AddressHero() {
             </button>
           </div>
           <p className="text-ink-muted text-sm tracking-wide">
-            We don&apos;t store your address. It stays on your device.{" "}
+            We use your address only to find your district. It goes to our
+            server and to the services that look up addresses, and we don&apos;t
+            save it in our database.{" "}
             <Link
               href="/privacy"
               className="hover:text-ink underline underline-offset-2"

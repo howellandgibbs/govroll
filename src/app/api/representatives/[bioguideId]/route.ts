@@ -49,12 +49,10 @@ export async function GET(
       orderBy: [{ votedAt: "desc" }, { bill: { date: "desc" } }],
     });
 
-    // Count bills this rep has sponsored
-    const fullName = `${rep.firstName} ${rep.lastName}`;
+    // By id, because the sponsor text ("Sen. Padilla, Alex [D-CA]") spells the
+    // name its own way.
     const sponsoredBillsCount = await prisma.bill.count({
-      where: {
-        sponsor: { contains: fullName },
-      },
+      where: { sponsorBioguideId: rep.bioguideId },
     });
 
     // Optionally fetch user's votes on the same bills

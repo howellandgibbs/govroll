@@ -13,13 +13,11 @@ import type {
  * unit-tested in node without pulling in React Query.
  */
 
-// How long a chamber's last successful check is treated as "current". The
-// compute-congress-status cron targets every 10 min, but GitHub Actions
-// routinely drops/delays high-frequency scheduled runs, so the real cadence is
-// closer to 20-30 min and can gap past an hour. Past this window we keep
-// showing the last-known status, just marked stale ("as of Xm ago") rather
-// than collapsing to "Status unavailable" — that blunt downgrade is reserved
-// for genuinely missing data. See freshness() / effectiveStatus().
+// How long a chamber's last successful check is treated as "current":
+// compute-congress-status runs every 30 min, so three missed runs. Past this
+// window we keep showing the last-known status, just marked stale ("as of Xm
+// ago") rather than collapsing to "Status unavailable" — that blunt downgrade
+// is reserved for genuinely missing data. See freshness() / effectiveStatus().
 export const STALENESS_CEILING_MS = 90 * 60 * 1000; // 90 min
 
 export interface Resolved {
@@ -149,8 +147,10 @@ export function resolveOverall(
 
 export function labelFor(status: StatusCode): string {
   switch (status) {
+    // The newest roll call we know of is half an hour to an hour old, so this
+    // can't say a vote is under way.
     case "voting":
-      return "Voting";
+      return "Voting today";
     case "in_session":
       return "In Session";
     case "pro_forma":

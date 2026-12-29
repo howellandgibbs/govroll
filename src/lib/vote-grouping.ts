@@ -13,7 +13,9 @@
  *   2. The most recent passage-category vote regardless of value
  *      (covers Present / Not Voting on final passage).
  *   3. The most recent vote in any category — fallback when the bill has
- *      only seen procedural roll calls so far.
+ *      only seen procedural roll calls so far. It's shown with a label and
+ *      never compared with the user's vote: a yes to table a bill isn't a
+ *      yes to the bill.
  *
  * This module is the single source of truth for "what does the rep think
  * about this bill" so the alignment score and the voting-record feed
@@ -45,7 +47,8 @@ export interface BillVoteGroup {
    *  the same bill (e.g. yes on cloture, no on passage). Worth surfacing
    *  in the UI because it usually signals a deliberate procedural stance. */
   hasMixedStances: boolean;
-  /** Alignment of the user's bill-level vote against the primary vote. */
+  /** Alignment of the user's bill-level vote against the primary vote.
+   *  "incomparable" when the rep never voted on passage. */
   alignment: AlignmentStatus;
   /** The user's vote on this bill (For/Against/Abstain), if any. */
   userVote: string | undefined;
@@ -76,10 +79,13 @@ export function pickPrimaryVote(votes: RepVoteRecord[]): RepVoteRecord {
   return sorted[0];
 }
 
+/** Only votes to end debate and votes on passage count. On those a yes helps the
+ *  bill, whereas voting no on an amendment and yes on the bill is ordinary. */
 function detectMixedStances(votes: RepVoteRecord[]): boolean {
   let sawYes = false;
   let sawNo = false;
   for (const v of votes) {
+    if (!isPassageCategory(v.category) && v.category !== "cloture") continue;
     if (isYesVote(v.repVote)) sawYes = true;
     else if (isNoVote(v.repVote)) sawNo = true;
     if (sawYes && sawNo) return true;
@@ -112,7 +118,9 @@ export function groupVotesByBill(
       votes: sortedVotes,
       primary,
       hasMixedStances: detectMixedStances(sortedVotes),
-      alignment: repAlignsWithUser(primary.repVote, userVote),
+      alignment: isPassageCategory(primary.category)
+        ? repAlignsWithUser(primary.repVote, userVote)
+        : "incomparable",
       userVote,
     });
   }

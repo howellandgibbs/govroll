@@ -1,11 +1,12 @@
 import type { RecessWindow } from "@/app/api/congress/calendar/route";
+import { isSessionDay } from "@/lib/congress-session/schedule";
 
 /**
  * Pure date logic for the CongressStatus month grid. No React, no I/O — unit
  * tested in node (see calendar-grid.test.ts).
  *
  * All math runs on UTC-midnight Date objects keyed by YYYY-MM-DD, mirroring
- * lib/congress-session/calendar.ts. "Today" is supplied as an Eastern calendar
+ * lib/congress-session/schedule.ts. "Today" is supplied as an Eastern calendar
  * day (the reference timezone for Congress) so the grid lands on the same day
  * the rest of the app considers current, regardless of the viewer's timezone.
  */
@@ -32,7 +33,8 @@ export interface DayCell {
 
 /** One chamber's session run state for a single day, within its week row. */
 export interface SessionBar {
-  inSession: boolean;
+  /** Null outside the published calendar. */
+  inSession: boolean | null;
   /** Left cap: run begins here (prev day in this row is not in session). */
   isRunStart: boolean;
   /** Right cap: run ends here (next day in this row is not in session). */
@@ -105,20 +107,6 @@ export function buildWindow(
 }
 
 /**
- * Is this day a scheduled session day for a chamber? Weekends are never session
- * days (matching the weekend-fallback rule in the status waterfall); otherwise
- * a weekday is "in session" unless it falls inside a published recess window.
- * ISO date strings compare correctly with `<=`/`>=`, so no parsing needed.
- */
-export function isInSession(cell: DayCell, recesses: RecessWindow[]): boolean {
-  if (cell.isWeekend) return false;
-  for (const r of recesses) {
-    if (cell.iso >= r.startDate && cell.iso <= r.endDate) return false;
-  }
-  return true;
-}
-
-/**
  * Per-day session bars for one week row + chamber, with run-cap flags so the
  * renderer can round only the ends of each consecutive in-session run and let
  * the interior days merge into one continuous bar.
@@ -127,11 +115,11 @@ export function computeBars(
   week: WeekRow,
   recesses: RecessWindow[],
 ): SessionBar[] {
-  const flags = week.days.map((c) => isInSession(c, recesses));
+  const flags = week.days.map((c) => isSessionDay(c.iso, recesses));
   return flags.map((inSession, i) => ({
     inSession,
-    isRunStart: inSession && !flags[i - 1],
-    isRunEnd: inSession && !flags[i + 1],
+    isRunStart: inSession === true && !flags[i - 1],
+    isRunEnd: inSession === true && !flags[i + 1],
   }));
 }
 

@@ -1,13 +1,8 @@
 import { prisma } from "@/lib/prisma";
 import { notFound, permanentRedirect } from "next/navigation";
 import dayjs from "dayjs";
-import {
-  getBillTypeInfo,
-  getJourneySteps,
-  getStatusExplanation,
-  getEffectiveStatus,
-  buildDynamicJourney,
-} from "@/lib/bill-helpers";
+import { getBillTypeInfo } from "@/lib/bill-helpers";
+import { getBillStage, momentumToShow } from "@/lib/bill-stage";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { BillHero } from "@/components/bills/bill-hero";
 import { BillStageSection } from "@/components/bills/bill-stage-section";
@@ -22,7 +17,6 @@ import {
   billIdentifierFor,
   parseBillPath,
 } from "@/lib/bills/url";
-import type { MomentumTier, DeathReason } from "@/types";
 
 type RouteParams = Promise<{
   congress: string;
@@ -290,26 +284,8 @@ export default async function BillDetailPage({
     : null;
 
   const typeInfo = getBillTypeInfo(bill.billType);
-  const effectiveStatus = getEffectiveStatus(
-    bill.billType,
-    bill.currentStatus,
-    actions,
-    textVersions,
-  );
-  const journeySteps =
-    actions.length > 0
-      ? buildDynamicJourney(
-          bill.billType,
-          bill.currentStatus,
-          actions,
-          textVersions,
-          effectiveStatus,
-        )
-      : getJourneySteps(bill.billType, effectiveStatus);
-  const statusExplanation = getStatusExplanation(
-    bill.billType,
-    effectiveStatus,
-  );
+  const stage = getBillStage(bill, actions, textVersions);
+  const effectiveStatus = stage.status;
   const isEnacted = effectiveStatus.startsWith("enacted_");
   const isPassed =
     effectiveStatus.startsWith("passed_") ||
@@ -324,7 +300,13 @@ export default async function BillDetailPage({
   // "Settled" = no further action expected. Used to drop the "yet" framing
   // on the sponsor card ("no cosponsors yet" reads as still-gathering for
   // bills that are actually done).
-  const isSettled = isEnacted || isFailed || bill.momentumTier === "DEAD";
+  const isSettled =
+    isEnacted ||
+    isFailed ||
+    stage.endedOn !== null ||
+    bill.momentumTier === "DEAD";
+
+  const momentum = momentumToShow(bill, stage);
 
   // Heuristic: title-led detection of pure amendment bills ("To amend the
   // FISA Amendments Act of 2008 to extend…"). Used to swap in amendment-
@@ -368,7 +350,7 @@ export default async function BillDetailPage({
             : null
         }
         typeLabel={typeInfo.label}
-        statusHeadline={statusExplanation.headline}
+        statusHeadline={stage.explanation.headline}
         // Status pill grammar: sapphire-deep fill + paper text = terminal
         // cleared; dashed/faded hollow = died (never red); outline = in
         // progress. Passed-one-chamber is still in progress, so it stays
@@ -382,15 +364,15 @@ export default async function BillDetailPage({
                 ? "border border-rule bg-transparent text-ink"
                 : "border border-rule bg-transparent text-ink-muted"
         }
-        momentumTier={bill.momentumTier as MomentumTier | null}
+        momentumTier={momentum.tier}
         daysSinceLastAction={bill.daysSinceLastAction}
-        deathReason={bill.deathReason as DeathReason | null}
+        deathReason={momentum.deathReason}
       />
 
       {/* ── Legislative stage: stepper + status caption (always visible) ── */}
       <BillStageSection
-        steps={journeySteps}
-        statusDetail={statusExplanation.detail}
+        steps={stage.steps}
+        statusDetail={stage.explanation.detail}
       />
 
       {/* ── AI-generated change summary (lazy-loaded on demand) ── */}

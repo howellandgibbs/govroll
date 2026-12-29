@@ -1,171 +1,425 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/fetch-representatives/route";
+import type { Legislator } from "@/lib/congress-legislators";
+import { createMember, memberFields } from "@/scripts/fetch-representatives";
 import { server } from "../msw-server";
 import { getTestPrisma } from "../db";
 import { invokeCron } from "../invoke";
+import {
+  DARLINE_GRAHAM,
+  HERN,
+  legislator,
+  LINDSEY_GRAHAM,
+  serveLegislators,
+  TEDFORD,
+} from "../legislators";
 
-const LEGISLATORS_URL =
-  "https://unitedstates.github.io/congress-legislators/legislators-current.json";
+/** Enough members for a believable roster file, whoever else a test adds. */
+const EVERYONE_ELSE: Legislator[] = [
+  ...Array.from({ length: 430 }, (_, i) =>
+    legislator({
+      bioguide: `X${String(i).padStart(6, "0")}`,
+      first: "Other",
+      last: `Member${i}`,
+      type: "rep",
+      state: "TX",
+      district: i + 1,
+      phone: `202-225-${1000 + i}`,
+    }),
+  ),
+  ...Array.from({ length: 97 }, (_, i) =>
+    legislator({
+      bioguide: `Y${String(i).padStart(6, "0")}`,
+      first: "Other",
+      last: `Senator${i}`,
+      type: "sen",
+      state: "TX",
+      phone: `202-224-${1000 + i}`,
+    }),
+  ),
+];
 
-/** A legislators-current.json entry (unitedstates/congress-legislators). */
-function legislator(o: {
-  bioguide: string;
-  first: string;
-  last: string;
-  type: "rep" | "sen";
-  state: string;
-  district?: number;
-  party: string;
-  end?: string;
-}) {
-  return {
-    id: { bioguide: o.bioguide },
-    name: { first: o.first, last: o.last },
-    terms: [
-      {
-        type: o.type,
-        start: "2025-01-03",
-        end: o.end ?? "2027-01-03",
-        state: o.state,
-        ...(o.district === undefined ? {} : { district: o.district }),
-        party: o.party,
-      },
-    ],
-  };
+type StoredMember = NonNullable<ReturnType<typeof memberFields>>;
+
+/** Store somebody as the job would have, apart from `overrides`. */
+async function store(
+  person: Legislator,
+  overrides: Partial<Omit<StoredMember, "chamber">> & {
+    chamber?: string;
+    slug?: string;
+  } = {},
+) {
+  return getTestPrisma().representative.create({
+    data: {
+      ...memberFields(person)!,
+      slug: person.id.bioguide.toLowerCase(),
+      ...overrides,
+    },
+  });
+}
+
+function stored(person: Legislator) {
+  return getTestPrisma().representative.findUnique({
+    where: { bioguideId: person.id.bioguide },
+  });
+}
+
+/** Postgres gives a row a new xmin each time it's written. */
+async function rowVersions(): Promise<Map<string, string>> {
+  const rows = await getTestPrisma().$queryRaw<
+    { bioguideId: string; xmin: string }[]
+  >`SELECT "bioguideId", xmin::text FROM "Representative"`;
+  return new Map(rows.map((r) => [r.bioguideId, r.xmin]));
 }
 
 describe("GET /api/cron/fetch-representatives", () => {
+  beforeEach(async () => {
+    await getTestPrisma().representative.createMany({
+      data: EVERYONE_ELSE.map((person) => ({
+        ...memberFields(person)!,
+        slug: person.id.bioguide.toLowerCase(),
+      })),
+    });
+  });
+
   it("rejects missing auth", async () => {
     const res = await invokeCron(GET, { auth: null });
     expect(res.status).toBe(401);
   });
 
-  it("returns ok with empty roster", async () => {
-    const res = await invokeCron(GET);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.ok).toBe(true);
-    expect(await getTestPrisma().representative.count()).toBe(0);
-  });
-
-  it("upserts members from the congress-legislators roster", async () => {
-    server.use(
-      http.get(LEGISLATORS_URL, () =>
-        HttpResponse.json([
-          legislator({
-            bioguide: "P000197",
-            first: "Nancy",
-            last: "Pelosi",
-            type: "rep",
-            state: "CA",
-            district: 11,
-            party: "Democrat",
-          }),
-          legislator({
-            bioguide: "S000033",
-            first: "Bernard",
-            last: "Sanders",
-            type: "sen",
-            state: "VT",
-            party: "Independent",
-            end: "2031-01-03",
-          }),
-          legislator({
-            bioguide: "N000147",
-            first: "Eleanor",
-            last: "Norton",
-            type: "rep",
-            state: "DC",
-            district: 0,
-            party: "Democrat",
-          }),
-        ]),
-      ),
-    );
-
-    const res = await invokeCron(GET);
-    expect(res.status).toBe(200);
-
-    const db = getTestPrisma();
-    const pelosi = await db.representative.findUnique({
-      where: { bioguideId: "P000197" },
+  it("adds members from the congress-legislators roster", async () => {
+    const pelosi = legislator({
+      bioguide: "P000197",
+      first: "Nancy",
+      last: "Pelosi",
+      type: "rep",
+      state: "CA",
+      district: 11,
+      party: "Democrat",
+      phone: "202-225-4965",
     });
-    expect(pelosi).toMatchObject({
+    const sanders = legislator({
+      bioguide: "S000033",
+      first: "Bernard",
+      last: "Sanders",
+      type: "sen",
+      state: "VT",
+      party: "Independent",
+      end: "2031-01-03",
+    });
+    const norton = legislator({
+      bioguide: "N000147",
+      first: "Eleanor",
+      last: "Norton",
+      type: "rep",
+      state: "DC",
+      district: 0,
+      party: "Democrat",
+    });
+    serveLegislators({ current: [pelosi, sanders, norton, ...EVERYONE_ELSE] });
+
+    const res = await invokeCron(GET);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      members: 530,
+      created: 3,
+      updated: 0,
+      retired: 0,
+    });
+
+    const row = await stored(pelosi);
+    expect(row).toMatchObject({
+      slug: "nancy-pelosi",
       lastName: "Pelosi",
       party: "Democrat",
       chamber: "representative",
       state: "CA",
       district: "11",
+      phone: "202-225-4965",
       link: "https://www.congress.gov/member/nancy-pelosi/P000197",
     });
-    expect(pelosi?.termEnd?.toISOString()).toBe("2027-01-03T00:00:00.000Z");
+    expect(row?.termEnd?.toISOString()).toBe("2027-01-03T00:00:00.000Z");
 
-    const sanders = await db.representative.findUnique({
-      where: { bioguideId: "S000033" },
-    });
-    expect(sanders).toMatchObject({
+    const senator = await stored(sanders);
+    expect(senator).toMatchObject({
       chamber: "senator",
       party: "Independent",
       district: null,
+      phone: null,
     });
-    expect(sanders?.termEnd?.toISOString()).toBe("2031-01-03T00:00:00.000Z");
+    expect(senator?.termEnd?.toISOString()).toBe("2031-01-03T00:00:00.000Z");
 
     // Delegates are "rep" terms with district 0, stored as at-large
     // representatives (GovTrack-era shape).
-    const norton = await db.representative.findUnique({
-      where: { bioguideId: "N000147" },
-    });
-    expect(norton).toMatchObject({
+    expect(await stored(norton)).toMatchObject({
       chamber: "representative",
       district: "At Large",
       link: "https://www.congress.gov/member/eleanor-norton/N000147",
     });
   });
 
-  it("updates existing members, moving their link to Congress.gov but keeping the slug", async () => {
-    const db = getTestPrisma();
-    await db.representative.create({
-      data: {
-        bioguideId: "S000033",
-        slug: "bernie-sanders",
-        firstName: "Bernard",
-        lastName: "Sanders",
-        state: "VT",
-        party: "Democrat",
-        chamber: "senator",
-        link: "https://www.govtrack.us/congress/members/bernard_sanders/400357",
-      },
+  it("updates what changed but keeps the slug", async () => {
+    const sanders = legislator({
+      bioguide: "S000033",
+      first: "Bernard",
+      last: "Sanders",
+      type: "sen",
+      state: "VT",
+      party: "Independent",
     });
-    server.use(
-      http.get(LEGISLATORS_URL, () =>
-        HttpResponse.json([
-          legislator({
-            bioguide: "S000033",
-            first: "Bernard",
-            last: "Sanders",
-            type: "sen",
-            state: "VT",
-            party: "Independent",
-          }),
-        ]),
-      ),
-    );
+    await store(sanders, {
+      slug: "bernie-sanders",
+      party: "Democrat",
+      link: "https://www.govtrack.us/congress/members/bernard_sanders/400357",
+    });
+    serveLegislators({ current: [sanders, ...EVERYONE_ELSE] });
 
     expect((await invokeCron(GET)).status).toBe(200);
-    const row = await db.representative.findUnique({
-      where: { bioguideId: "S000033" },
-    });
-    expect(row).toMatchObject({
+    expect(await stored(sanders)).toMatchObject({
       party: "Independent",
       slug: "bernie-sanders",
       link: "https://www.congress.gov/member/bernard-sanders/S000033",
     });
   });
 
+  it("marks whoever has left as former, from the day they left, and keeps the rest of their row", async () => {
+    // David Scott left in April 2026 and Lindsey Graham in July. At the end of
+    // the year both were still listed as sitting members.
+    const scott = legislator({
+      bioguide: "S001157",
+      first: "David",
+      last: "Scott",
+      type: "rep",
+      state: "GA",
+      district: 13,
+      party: "Democrat",
+      end: "2026-04-21",
+      phone: "202-225-2939",
+    });
+    const vance = legislator({
+      bioguide: "V000137",
+      lis: "S421",
+      first: "James David",
+      last: "Vance",
+      type: "sen",
+      state: "OH",
+      end: "2025-01-09",
+    });
+    const termEnd = new Date("2027-01-03");
+    await store(scott, { slug: "david-scott", termEnd });
+    await store(LINDSEY_GRAHAM, { slug: "lindsey-graham", termEnd });
+    const vanceRow = await store(vance, {
+      chamber: "vice president",
+      state: "",
+      termEnd,
+    });
+    const files = {
+      current: [DARLINE_GRAHAM, ...EVERYONE_ELSE],
+      historical: [scott, LINDSEY_GRAHAM, vance],
+    };
+    const downloads = serveLegislators(files);
+
+    const res = await invokeCron(GET);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      created: 1,
+      updated: 0,
+      retired: 2,
+    });
+    expect(await stored(scott)).toMatchObject({
+      chamber: "former_representative",
+      termEnd: new Date("2026-04-21"),
+      slug: "david-scott",
+      state: "GA",
+      district: "13",
+      party: "Democrat",
+    });
+    expect(await stored(LINDSEY_GRAHAM)).toMatchObject({
+      chamber: "former_senator",
+      termEnd: new Date("2026-07-11"),
+      slug: "lindsey-graham",
+      state: "SC",
+      party: "Republican",
+    });
+    expect(await stored(DARLINE_GRAHAM)).toMatchObject({ chamber: "senator" });
+    // Stored as "vice president" since he left the Senate: neither sitting nor
+    // ours to change.
+    expect(await stored(vance)).toEqual(vanceRow);
+
+    // The 13.5 MB file is needed only for the day somebody left.
+    expect(downloads).toEqual(["current", "historical"]);
+    expect(await (await invokeCron(GET)).json()).toMatchObject({ retired: 0 });
+    expect(downloads).toEqual(["current", "historical", "current"]);
+  });
+
+  it("seats somebody who comes back, without their old office's number", async () => {
+    // Sherrod Brown lost his seat in January 2025 and returned in December
+    // 2026, when the file had no number for him yet.
+    const brown = legislator({
+      bioguide: "B000944",
+      lis: "S307",
+      first: "Sherrod",
+      last: "Brown",
+      type: "sen",
+      state: "OH",
+      party: "Democrat",
+      start: "2026-12-15",
+      end: "2029-01-03",
+    });
+    await store(brown, {
+      chamber: "former_senator",
+      termEnd: new Date("2025-01-03"),
+      phone: "202-224-2315",
+    });
+    serveLegislators({ current: [brown, ...EVERYONE_ELSE] });
+
+    expect((await invokeCron(GET)).status).toBe(200);
+    expect(await stored(brown)).toMatchObject({
+      chamber: "senator",
+      termEnd: new Date("2029-01-03"),
+      phone: null,
+    });
+  });
+
+  it("gives everyone the number of the office they hold now", async () => {
+    // Hern moved from the House to the Senate. Tedford has his old office and
+    // its number, and had none stored.
+    await store(HERN, {
+      chamber: "representative",
+      district: "1",
+      phone: "202-225-2211",
+      slug: "kevin-hern",
+    });
+    await store(TEDFORD, { phone: null });
+    // Another who moved, before the file has a number for the new office.
+    const moore = legislator({
+      bioguide: "M001212",
+      first: "Barry",
+      last: "Moore",
+      type: "sen",
+      state: "AL",
+    });
+    await store(moore, {
+      chamber: "representative",
+      district: "1",
+      phone: "202-225-4931",
+    });
+    // Nobody's number is replaced with nothing while they stay where they are.
+    const unlisted = legislator({
+      bioguide: "R000579",
+      first: "Patrick",
+      last: "Ryan",
+      type: "rep",
+      state: "NY",
+      district: 18,
+    });
+    await store(unlisted, { phone: "202-225-5614" });
+    serveLegislators({
+      current: [HERN, TEDFORD, moore, unlisted, ...EVERYONE_ELSE],
+    });
+
+    expect(await (await invokeCron(GET)).json()).toMatchObject({ updated: 3 });
+    expect(await stored(HERN)).toMatchObject({
+      chamber: "senator",
+      district: null,
+      phone: "202-224-4721",
+      slug: "kevin-hern",
+    });
+    expect((await stored(TEDFORD))?.phone).toBe("202-225-2211");
+    expect(await stored(moore)).toMatchObject({
+      chamber: "senator",
+      phone: null,
+    });
+    expect((await stored(unlisted))?.phone).toBe("202-225-5614");
+  });
+
+  it("writes only the rows that changed", async () => {
+    // Bytes sent to the database count against a small free allowance.
+    const [changed, ...same] = EVERYONE_ELSE;
+    const before = await rowVersions();
+    serveLegislators({
+      current: [
+        { ...changed, terms: [{ ...changed.terms[0], party: "Independent" }] },
+        ...same,
+      ],
+    });
+
+    expect((await invokeCron(GET)).status).toBe(200);
+    const after = await rowVersions();
+    expect(
+      [...after].filter(([id, version]) => version !== before.get(id)),
+    ).toHaveLength(1);
+    expect((await stored(changed))?.party).toBe("Independent");
+  });
+
+  it.each([
+    ["representatives", EVERYONE_ELSE.slice(31)],
+    ["senators", EVERYONE_ELSE.slice(0, -8)],
+  ])(
+    "changes nothing and fails when the file is short of %s",
+    async (_, current) => {
+      const before = await rowVersions();
+      serveLegislators({ current, historical: EVERYONE_ELSE });
+
+      const res = await invokeCron(GET);
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body.ok).toBe(false);
+      expect(await rowVersions()).toEqual(before);
+    },
+  );
+
+  it("changes nothing when it can't read the file of former members", async () => {
+    // Half of the change would seat Tedford beside the member he replaced.
+    const hern = await store(HERN, {
+      chamber: "representative",
+      district: "1",
+    });
+    serveLegislators({ current: [TEDFORD, ...EVERYONE_ELSE] });
+    server.use(
+      http.get(
+        "https://unitedstates.github.io/congress-legislators/legislators-historical.json",
+        () => new HttpResponse(null, { status: 404 }),
+      ),
+    );
+    const before = await rowVersions();
+
+    expect((await invokeCron(GET)).status).toBe(500);
+    expect(await rowVersions()).toEqual(before);
+
+    serveLegislators({ current: [TEDFORD, ...EVERYONE_ELSE] });
+    expect((await invokeCron(GET)).status).toBe(200);
+    expect(await stored(TEDFORD)).toMatchObject({ chamber: "representative" });
+    expect(await stored(HERN)).toEqual({
+      ...hern,
+      chamber: "former_representative",
+      termEnd: null,
+    });
+  });
+
+  it("stores everyone else when one row can't be written, then fails the run", async () => {
+    const broken = legislator({
+      bioguide: "Z000001",
+      first: "No",
+      last: "State",
+      type: "rep",
+      state: null as unknown as string,
+    });
+    serveLegislators({ current: [broken, TEDFORD, ...EVERYONE_ELSE] });
+
+    expect((await invokeCron(GET)).status).toBe(500);
+    expect(await stored(broken)).toBeNull();
+    expect(await stored(TEDFORD)).not.toBeNull();
+  });
+
   it("returns 500 when the roster source is down", async () => {
     server.use(
-      http.get(LEGISLATORS_URL, () => new HttpResponse(null, { status: 500 })),
+      http.get(
+        "https://unitedstates.github.io/congress-legislators/*",
+        () => new HttpResponse(null, { status: 500 }),
+      ),
     );
     const res = await invokeCron(GET);
     expect(res.status).toBe(500);
@@ -173,49 +427,38 @@ describe("GET /api/cron/fetch-representatives", () => {
     expect(body.ok).toBe(false);
   });
 
-  it("disambiguates slugs for two same-named members instead of aborting the sweep", async () => {
-    // There really are two Rep. Mike Rogers (AL-03 and MI-08). On the create
-    // path the second one collides on the unique `slug` — pre-fix that threw
-    // and (being swallowed) silently aborted the entire weekly roster sweep.
-    // Now each upsert is isolated and the slug is disambiguated by state.
-    server.use(
-      http.get(LEGISLATORS_URL, () =>
-        HttpResponse.json([
-          legislator({
-            bioguide: "R000575",
-            first: "Mike",
-            last: "Rogers",
-            type: "rep",
-            state: "AL",
-            district: 3,
-            party: "Republican",
-          }),
-          legislator({
-            bioguide: "R000585",
-            first: "Mike",
-            last: "Rogers",
-            type: "rep",
-            state: "MI",
-            district: 8,
-            party: "Republican",
-          }),
-        ]),
-      ),
+  it("gives two members of the same name slugs of their own", async () => {
+    // There really are two Rep. Mike Rogers (AL-03 and MI-08).
+    const rogers = (bioguide: string, state: string, district: number) =>
+      legislator({
+        bioguide,
+        first: "Mike",
+        last: "Rogers",
+        type: "rep",
+        state,
+        district,
+      });
+    const people = [rogers("R000575", "AL", 3), rogers("R000585", "MI", 8)];
+    serveLegislators({ current: [...people, ...EVERYONE_ELSE] });
+
+    expect((await invokeCron(GET)).status).toBe(200);
+    const slugs = await Promise.all(
+      people.map(async (p) => (await stored(p))?.slug),
     );
-
-    const res = await invokeCron(GET);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.ok).toBe(true);
-
-    const reps = await getTestPrisma().representative.findMany({
-      orderBy: { bioguideId: "asc" },
-    });
-    // BOTH members are stored — the collision did not abort the sweep.
-    expect(reps).toHaveLength(2);
-    const slugs = reps.map((r) => r.slug).sort();
     expect(slugs).toEqual(["mike-rogers", "mike-rogers-mi"]);
-    // And the slugs are distinct (the unique constraint is satisfied).
-    expect(new Set(slugs).size).toBe(2);
+  });
+
+  it("adds a member once when fetch-votes adds them at the same moment", async () => {
+    // Likely on the evening of a Jan 3, when both jobs meet the new members.
+    const members = [TEDFORD, HERN, DARLINE_GRAHAM].map(
+      (p) => memberFields(p)!,
+    );
+    const add = (member: StoredMember) =>
+      createMember(getTestPrisma(), member, true);
+    for (const member of members) {
+      const [first, second] = await Promise.all([add(member), add(member)]);
+      expect(second).toBe(first);
+    }
+    expect((await stored(TEDFORD))?.slug).toBe("mark-tedford");
   });
 });

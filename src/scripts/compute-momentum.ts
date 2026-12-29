@@ -2,9 +2,12 @@ import "dotenv/config";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
 import {
   computeMomentum,
+  deathAtCongressEnd,
   getCurrentCongress,
   isImminentFloorAction,
   isMajorAction,
+  stoppedByCongressEnd,
+  type DeathReason,
   type MomentumTier,
 } from "../lib/momentum";
 
@@ -21,6 +24,55 @@ const DAY_MS = 86_400_000;
 // kills it mid-flight — surfacing as a curl timeout in the GitHub Actions
 // ingest job.
 const DEADLINE_MS = 45_000;
+
+// How many of an ended Congress's bills one run may close (see below). The
+// 119th leaves about 1,800 in the live feed, so they all go in the first run.
+const CLOSE_LIMIT = 3000;
+
+/**
+ * When a Congress ends, every bill it left unfinished dies at once, but the
+ * pass below takes most of a week to come round to them all. Until then the
+ * feed would list ~1,800 dead bills as live. The rule is one line, so apply it
+ * to them in bulk, most prominent first. A run that finds none costs one query.
+ */
+async function closeEndedCongress(
+  now: Date,
+  currentCongress: number,
+): Promise<number> {
+  const open = await prisma.bill.findMany({
+    where: {
+      congressNumber: { lt: currentCongress },
+      momentumTier: { in: ["ADVANCING", "ACTIVE", "STALLED", "DORMANT"] },
+    },
+    select: { id: true, currentStatus: true, congressNumber: true },
+    orderBy: { momentumScore: { sort: "desc", nulls: "last" } },
+    take: CLOSE_LIMIT,
+  });
+  const byReason = new Map<DeathReason, number[]>();
+  for (const b of open) {
+    // Still with the President, or finished and due a new score below.
+    if (!stoppedByCongressEnd(b.currentStatus, b.congressNumber, now)) continue;
+    const reason = deathAtCongressEnd(b.currentStatus);
+    byReason.set(reason, [...(byReason.get(reason) ?? []), b.id]);
+  }
+  let closed = 0;
+  for (const [deathReason, ids] of byReason) {
+    const { count } = await prisma.bill.updateMany({
+      where: { id: { in: ids } },
+      data: {
+        momentumTier: "DEAD",
+        momentumScore: 0,
+        deathReason,
+        momentumComputedAt: now,
+      },
+    });
+    closed += count;
+  }
+  if (closed > 0) {
+    console.log(`[momentum] closed ${closed} bills of ended Congresses`);
+  }
+  return closed;
+}
 
 /**
  * Recomputes the momentum signal on Bill. Pulls only the fields needed, and
@@ -43,9 +95,11 @@ export async function computeMomentumFunction(
   failed: number;
   processed: number;
   timedOut: boolean;
+  closed: number;
 }> {
   const now = new Date();
   const currentCongress = getCurrentCongress(now);
+  const closed = await closeEndedCongress(now, currentCongress);
 
   const staleCutoff = new Date(now.getTime() - 20 * 3600_000);
   const recentActivityCutoff = new Date(now.getTime() - 7 * DAY_MS);
@@ -99,7 +153,7 @@ export async function computeMomentumFunction(
 
   if (bills.length === 0) {
     console.log("[momentum] nothing to compute");
-    return { ok: 0, failed: 0, processed: 0, timedOut: false };
+    return { ok: 0, failed: 0, processed: 0, timedOut: false, closed };
   }
 
   const billDbIds = bills.map((b) => b.id);
@@ -250,7 +304,7 @@ export async function computeMomentumFunction(
       timedOut ? ` (timed out at ${ok + failed}/${bills.length})` : ""
     } [${tierSummary}]`,
   );
-  return { ok, failed, processed: ok + failed, timedOut };
+  return { ok, failed, processed: ok + failed, timedOut, closed };
 }
 
 if (require.main === module) {

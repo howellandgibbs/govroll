@@ -4,6 +4,8 @@
  * the same address hit the cache (staleTime: 30s) instead of re-fetching.
  */
 
+import { vacantSeats, type SeatInCongress } from "@/lib/representative-utils";
+
 export interface RepByAddress {
   name: string;
   party: string;
@@ -16,8 +18,7 @@ export interface RepByAddress {
   lastName: string;
   imageUrl: string | null;
   phone: string | null;
-  /** End of current term, ISO string (or null). Drives the next-election
-   * countdown — see nextElection(). */
+  /** End of the current term, ISO string (or null) — see termLine(). */
   termEnd: string | null;
 }
 
@@ -25,10 +26,11 @@ export function repsByAddressQueryKey(address: string) {
   return ["reps-by-address", address] as const;
 }
 
+/** Who represents an address, and which of its seats nobody holds. */
 export async function fetchRepsByAddress(
   address: string,
   signal?: AbortSignal,
-): Promise<RepByAddress[]> {
+) {
   const res = await fetch("/api/representatives/by-address", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -39,7 +41,8 @@ export async function fetchRepsByAddress(
     throw new Error(`Rep lookup failed (${res.status})`);
   }
   const data = await res.json();
-  return data.representatives ?? [];
+  const reps: RepByAddress[] = data.representatives ?? [];
+  return { reps, vacancies: vacantSeats(data.state, data.district, reps) };
 }
 
 export function repsForBillQueryKey(billId: number, address: string) {
@@ -48,6 +51,9 @@ export function repsForBillQueryKey(billId: number, address: string) {
 
 export interface RepsForBillResult {
   representatives: unknown[];
+  /** The address's seats that nobody holds, in the chambers this bill is
+   * for. */
+  vacancies: SeatInCongress[];
   chamberPassage: unknown[];
   /** bioguideId of the sponsor when known. Lets the rep card label the
    * sponsor's row "Sponsored this bill" instead of treating the sponsor
@@ -75,6 +81,7 @@ export async function fetchRepsForBill(
   const data = await res.json();
   return {
     representatives: data.representatives ?? [],
+    vacancies: data.vacancies ?? [],
     chamberPassage: data.chamberPassage ?? [],
     sponsorBioguideId: data.sponsorBioguideId ?? null,
     introducedDate: data.introducedDate ?? null,

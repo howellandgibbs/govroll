@@ -3,10 +3,11 @@ import type { Metadata } from "next";
 
 import { prisma } from "@/lib/prisma";
 import { pickBillHeadline } from "@/lib/bill-headline";
+import { getBillStage } from "@/lib/bill-stage";
 import { buildReaderSections } from "@/lib/bills/reader-sections";
 import { firstRenderSectionCount, readerStats } from "@/lib/bills/reader-stats";
 import { maybeFetchBillTextInBackground } from "@/lib/on-demand-bill-text";
-import { getCurrentCongress } from "@/lib/momentum";
+import { oldestFollowedCongress } from "@/lib/stale-bill-content";
 import {
   billReadHref,
   billIdentifierFor,
@@ -150,10 +151,11 @@ export default async function BillReaderPage({
   );
   if (!billIdKey) notFound();
 
-  // Three parallel queries — bill metadata, the latest text-bearing
-  // version we'll render, and the slim version list for the picker. We
-  // keep the picker list separate so we don't pay for every version's
-  // `fullText` just to render the dropdown labels.
+  // Four parallel queries — bill metadata, the latest text-bearing
+  // version we'll render, the slim version list for the picker, and the
+  // action log, which says where the bill stands. We keep the picker list
+  // separate so we don't pay for every version's `fullText` just to render
+  // the dropdown labels.
   //
   // Bill.fullText is intentionally omitted from the bill query: the
   // text-bearing payload comes from BillTextVersion, and the legacy
@@ -177,7 +179,7 @@ export default async function BillReaderPage({
     },
   });
 
-  const [bill, renderVersion, pickerVersions] = await Promise.all([
+  const [bill, renderVersion, pickerVersions, actions] = await Promise.all([
     prisma.bill.findUnique({
       where: { billId: billIdKey },
       select: {
@@ -187,6 +189,8 @@ export default async function BillReaderPage({
         billType: true,
         textFetchAttemptedAt: true,
         currentStatus: true,
+        congressNumber: true,
+        latestActionDate: true,
         sponsor: true,
         // Title-fallback fields for pickBillHeadline. The reader's H1,
         // sticky breadcrumb, and "text not yet available" page all use
@@ -211,6 +215,10 @@ export default async function BillReaderPage({
         versionDate: true,
         isSubstantive: true,
       },
+    }),
+    prisma.billAction.findMany({
+      where: { bill: { billId: billIdKey } },
+      select: { actionDate: true, chamber: true, text: true, actionType: true },
     }),
   ]);
 
@@ -248,11 +256,11 @@ export default async function BillReaderPage({
   }
 
   if (!renderableText) {
-    // A bill from an ended Congress with no text by now won't get any
+    // A bill from a Congress that ended months ago won't get a text any more
     // (pre-2003 bills have no machine-readable text at all). 404 so crawlers
     // drop the URL instead of re-requesting an empty page; notFound() also
     // injects `noindex`. The detail page never links here without text.
-    if (parsed.congress < getCurrentCongress()) notFound();
+    if (parsed.congress < oldestFollowedCongress()) notFound();
 
     // Only this rare no-text path needs the version count, so compute it
     // here with a cheap targeted COUNT. Previously this rode along as a
@@ -309,6 +317,8 @@ export default async function BillReaderPage({
     }));
 
   const detailHref = canonicalReadHref.replace(/\/read$/, "");
+  // Worked out the way the bill's own page does, so the two can't disagree.
+  const stage = getBillStage(bill, actions, []);
 
   // Long bills: server-render the opening sections only; <BillReader>
   // fetches the rest from the version API after hydration. Rendered text
@@ -327,7 +337,9 @@ export default async function BillReaderPage({
         title: bill.title,
         headline,
         billType: bill.billType,
-        currentStatus: bill.currentStatus,
+        currentStatus: stage.status,
+        statusHeadline: stage.explanation.headline,
+        statusDetail: stage.explanation.detail,
         sponsor: bill.sponsor,
         displayNumber: displayNumberFor(bill.billType, parsed.number),
         congressLabel: congressOrdinal(parsed.congress),

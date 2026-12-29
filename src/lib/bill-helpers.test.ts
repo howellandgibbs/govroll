@@ -1,172 +1,10 @@
 import { describe, it, expect } from "vitest";
 import {
-  buildDynamicJourney,
-  getEffectiveStatus,
   formatJourneyDate,
+  getJourneySteps,
+  getStatusExplanation,
+  lastDayToSign,
 } from "./bill-helpers";
-
-// Reproduces the production state of S. 1884 (bill 11315) on 2026-04-17:
-// the DB still carries currentStatus="passed_bill" but the ingested actions
-// include both a "Became Public Law..." and a "Signed by President." row
-// dated 2026-04-13. Congress.gov returns actionType="President" for these.
-const signedBillActions = [
-  {
-    actionDate: new Date("2025-05-22T00:00:00Z"),
-    chamber: "Senate",
-    text: "Read twice and referred to the Committee on the Judiciary.",
-    actionType: "IntroReferral",
-  },
-  {
-    actionDate: new Date("2025-05-22T00:00:00Z"),
-    chamber: null,
-    text: "Introduced in Senate",
-    actionType: "IntroReferral",
-  },
-  {
-    actionDate: new Date("2025-11-18T00:00:00Z"),
-    chamber: "Senate",
-    text: "Committee on the Judiciary. Reported by Senator Grassley with amendments. Without written report.",
-    actionType: "Committee",
-  },
-  {
-    actionDate: new Date("2025-12-10T00:00:00Z"),
-    chamber: "Senate",
-    text: "Passed Senate with amendments by Unanimous Consent.",
-    actionType: "Floor",
-  },
-  {
-    actionDate: new Date("2026-03-16T00:00:00Z"),
-    chamber: "House",
-    text: "On motion to suspend the rules and pass the bill Agreed to by voice vote.",
-    actionType: "Floor",
-  },
-  {
-    actionDate: new Date("2026-04-02T00:00:00Z"),
-    chamber: "House",
-    text: "Presented to President.",
-    actionType: "Floor",
-  },
-  {
-    actionDate: new Date("2026-04-13T00:00:00Z"),
-    chamber: null,
-    text: "Became Public Law No: 119-82.",
-    actionType: "President",
-  },
-  {
-    actionDate: new Date("2026-04-13T00:00:00Z"),
-    chamber: null,
-    text: "Signed by President.",
-    actionType: "President",
-  },
-];
-
-describe("buildDynamicJourney — enacted bill with stale passed_bill status", () => {
-  it("collapses Became-Public-Law and Signed-by-President into a single Signed into Law step", () => {
-    const steps = buildDynamicJourney(
-      "senate_bill",
-      "passed_bill",
-      signedBillActions,
-      [],
-    );
-    const signed = steps.filter((s) => s.label === "Signed into Law");
-    expect(signed).toHaveLength(1);
-    expect(signed[0].status).toBe("completed");
-  });
-
-  it("does not append a Presidential-signature future step when actions show the bill was signed", () => {
-    const steps = buildDynamicJourney(
-      "senate_bill",
-      "passed_bill",
-      signedBillActions,
-      [],
-    );
-    const labels = steps.map((s) => s.label);
-    expect(labels).not.toContain("Presidential signature");
-    expect(labels).not.toContain("Become Law");
-  });
-
-  it("marks the Signed into Law step as the terminal completed step (no lingering current/upcoming)", () => {
-    const steps = buildDynamicJourney(
-      "senate_bill",
-      "passed_bill",
-      signedBillActions,
-      [],
-    );
-    const last = steps[steps.length - 1];
-    expect(last.label).toBe("Signed into Law");
-    expect(last.status).toBe("completed");
-    expect(steps.every((s) => s.status === "completed")).toBe(true);
-  });
-
-  it("recognizes Congress.gov 'President' actionType as a signing action (not only 'BecameLaw')", () => {
-    const minimal = [
-      {
-        actionDate: new Date("2026-01-01T00:00:00Z"),
-        chamber: "Senate",
-        text: "Read twice and referred to the Committee on the Judiciary.",
-        actionType: "IntroReferral",
-      },
-      {
-        actionDate: new Date("2026-02-01T00:00:00Z"),
-        chamber: "Senate",
-        text: "Passed Senate by Unanimous Consent.",
-        actionType: "Floor",
-      },
-      {
-        actionDate: new Date("2026-03-01T00:00:00Z"),
-        chamber: "House",
-        text: "On passage Passed without objection.",
-        actionType: "Floor",
-      },
-      {
-        actionDate: new Date("2026-04-01T00:00:00Z"),
-        chamber: null,
-        text: "Became Public Law No: 119-99.",
-        actionType: "President",
-      },
-    ];
-
-    const steps = buildDynamicJourney(
-      "senate_bill",
-      "passed_bill",
-      minimal,
-      [],
-    );
-    expect(steps.some((s) => s.label === "Signed into Law")).toBe(true);
-  });
-});
-
-describe("getEffectiveStatus", () => {
-  it("promotes passed_bill to enacted_signed when actions include a signing action", () => {
-    expect(
-      getEffectiveStatus("senate_bill", "passed_bill", signedBillActions, []),
-    ).toBe("enacted_signed");
-  });
-
-  it("leaves passed_bill unchanged when no signing action exists yet", () => {
-    const notYetSigned = signedBillActions.filter(
-      (a) => a.actionType !== "President",
-    );
-    expect(
-      getEffectiveStatus("senate_bill", "passed_bill", notYetSigned, []),
-    ).toBe("passed_bill");
-  });
-
-  it("still preserves the existing pass_back_{chamber} correction when last milestone is 'with changes'", () => {
-    // Senate-origin bill: Senate passed, House passed with amendments → Senate
-    // needs to vote on changes. Last milestone will end up as "Passed House
-    // (with changes)" once version details get attached — but without
-    // version records this fallback isn't triggered, so this test just
-    // asserts that the signing-promotion change didn't break the prior
-    // behavior for non-enacted bills.
-    const noSigning = signedBillActions.filter(
-      (a) => a.actionType !== "President",
-    );
-    expect(
-      getEffectiveStatus("senate_bill", "passed_bill", noSigning, []),
-    ).toBe("passed_bill");
-  });
-});
 
 describe("formatJourneyDate", () => {
   // The bug: action dates are stored as UTC midnight (2026-04-13T00:00:00Z),
@@ -182,5 +20,89 @@ describe("formatJourneyDate", () => {
   it("handles New Year's UTC midnight without shifting the year backward", () => {
     const iso = "2026-01-01T00:00:00.000Z";
     expect(formatJourneyDate(iso, "long")).toBe("Jan 1, 2026");
+  });
+});
+
+describe("lastDayToSign", () => {
+  it.each([
+    // Both became law unsigned the day after their last day.
+    ["H.R. 6644, a law on Jul 11", "2026-06-29", "2026-07-10"],
+    ["S. 629, a law on Jul 12", "2026-06-30", "2026-07-11"],
+    // Vetoed on its last day.
+    ["H.R. 185", "2026-12-04", "2026-12-16"],
+    // Christmas and New Year's Day count.
+    ["the bills of Dec 22", "2026-12-22", "2027-01-02"],
+    ["a bill that arrives on a Sunday", "2026-12-20", "2026-12-31"],
+  ])("counts ten days without Sundays: %s", (_, presented, last) => {
+    expect(lastDayToSign(presented)).toBe(last);
+  });
+});
+
+describe("getStatusExplanation", () => {
+  const detail = (...args: Parameters<typeof getStatusExplanation>) =>
+    getStatusExplanation(...args).detail;
+
+  it("doesn't say the President has a bill that hasn't been sent", () => {
+    const after = (facts?: Parameters<typeof getStatusExplanation>[2]) =>
+      detail("house_bill", "passed_bill", facts).replace(
+        "This bill has passed both the House and the Senate. ",
+        "",
+      );
+    // Without its action log there's no telling.
+    expect(after()).toBe(
+      "From there it goes to the President, to be signed into law or vetoed.",
+    );
+    expect(after({ presentedOn: null })).toMatch(/^It goes to the President/);
+    expect(after({ presentedOn: "2026-12-18" })).toBe(
+      "It reached the President on Dec 18, 2026. The President has until Dec 30, 2026, to sign or veto it. With neither, it becomes law unless Congress has adjourned.",
+    );
+  });
+
+  it("doesn't claim that an old bill never passed", () => {
+    // H.R. 1628 of the 115th, the American Health Care Act, is stored as
+    // introduced. The House passed it 217-213.
+    for (const status of ["introduced", "reported"]) {
+      const text = detail("house_bill", status, { ended: true });
+      expect(text).toContain("That Congress has ended");
+      expect(text).not.toMatch(/pass/);
+    }
+  });
+
+  it("speaks of an ended Congress in the past", () => {
+    for (const status of [
+      "introduced",
+      "reported",
+      "pass_over_house",
+      "pass_back_senate",
+      "prov_kill_cloturefailed",
+      "prov_kill_suspensionfailed",
+      "prov_kill_pingpongfail",
+      "prov_kill_veto",
+    ]) {
+      const text = detail("house_bill", status, { ended: true });
+      expect(text, status).toMatch(/ended/);
+      expect(text, status).not.toMatch(
+        /awaiting|is now before|must now|could (?:be|still)|can still|can attempt|working its way/,
+      );
+    }
+  });
+
+  it("calls a resolution a resolution", () => {
+    expect(detail("house_resolution", "introduced")).toMatch(
+      /^This resolution has been filed/,
+    );
+    expect(detail("senate_joint_resolution", "pass_over_senate")).toMatch(
+      /^This joint resolution has been approved/,
+    );
+  });
+});
+
+describe("getJourneySteps", () => {
+  it("doesn't put a signature on a law the President never signed", () => {
+    for (const status of ["enacted_tendayrule", "enacted_veto_override"]) {
+      const steps = getJourneySteps("house_bill", status);
+      expect(steps.map((s) => s.label)).not.toContain("Presidential signature");
+      expect(steps.every((s) => s.status === "completed")).toBe(true);
+    }
   });
 });

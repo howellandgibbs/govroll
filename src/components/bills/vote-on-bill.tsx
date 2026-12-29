@@ -13,12 +13,7 @@ import {
   submitVote as submitVoteApi,
   userVoteQueryKey,
 } from "@/lib/queries/votes-client";
-import {
-  tallyRollCall,
-  rollCallOutcome,
-  voteCategoryLabel,
-  type RollCallOutcome,
-} from "@/lib/votes";
+import { rollCallOutcome, settlesBill, voteContextLabel } from "@/lib/votes";
 
 /**
  * Proportional stacked tally bar: maya | flame | blank, framed by a 1px
@@ -67,78 +62,81 @@ function KeySwatch({ color }: { color: string }) {
   );
 }
 
-function inferChamber(rollCall: RollCallVote): string {
-  if (rollCall.chamber === "house") return "House";
-  if (rollCall.chamber === "senate") return "Senate";
-  // Infer from vote totals: Senate has 100 members, House has 435
-  const total = rollCall.votes.reduce((sum, v) => sum + v.count, 0);
-  return total > 200 ? "House" : "Senate";
+function chamberName(rollCall: RollCallVote): string {
+  return rollCall.chamber === "house" ? "House" : "Senate";
 }
 
 /**
- * How the result line reads. We only assert Passed/Failed when the motion's
- * threshold is known (see {@link rollCallOutcome}); for cloture and 2/3
- * motions we name the motion so the verdict reads against the right bar, and
- * for ambiguous/procedural votes we show the bare tally with whatever context
- * the category gives — never a guessed verdict.
+ * How the result line reads. The fast track and a veto override need
+ * two-thirds, so we name them: 250-180 would look wrong as a plain "Failed".
+ * A vote to set the bill aside isn't on the bill, so it says what it did.
  */
 function outcomeLine(
-  category: string | null,
-  outcome: RollCallOutcome,
+  { category, result: official }: RollCallVote,
+  result: "Passed" | "Failed",
   yea: number,
   nay: number,
 ): string {
   const tally = `${yea}-${nay}`;
-
-  if (outcome.kind === "raw") {
-    const label = category ? voteCategoryLabel(category) : null;
-    return label && label !== "Vote" ? `${label} · ${tally}` : tally;
+  if (official?.motion) {
+    return `Voted ${tally} ${voteContextLabel(category, official.motion)}`;
   }
 
   const qualifier =
-    category === "cloture"
-      ? "Cloture"
-      : category === "passage_suspension"
-        ? "Suspension"
-        : category === "veto_override"
-          ? "Veto override"
-          : null;
+    category === "passage_suspension"
+      ? "Suspension"
+      : category === "veto_override"
+        ? "Veto override"
+        : null;
 
   return qualifier
-    ? `${qualifier} ${outcome.result.toLowerCase()} · ${tally}`
-    : `${outcome.result} ${tally}`;
+    ? `${qualifier} ${result.toLowerCase()} · ${tally}`
+    : `${result} ${tally}`;
 }
 
 export function RollCallCard({ rollCall }: { rollCall: RollCallVote }) {
-  // Normalize Yea/Aye and Nay/No through the votes source of truth.
-  const tally = tallyRollCall(rollCall.votes);
-  const { yea, nay, present, notVoting } = tally;
-  const total = yea + nay + present + notVoting;
+  const outcome = rollCallOutcome(rollCall);
 
-  // Threshold-aware: a 55-45 cloture or 250-180 suspension FAILS even though
-  // yea > nay, so the verdict comes from the motion's category, not a guess.
-  const outcome = rollCallOutcome(rollCall.category, tally);
-
-  const dateStr = rollCall.votedAt
-    ? new Date(rollCall.votedAt).toLocaleDateString("en-US", {
+  const day = rollCall.result?.date ?? rollCall.votedAt;
+  const dateStr = day
+    ? new Date(day).toLocaleDateString("en-US", {
         month: "short",
         day: "numeric",
         year: "numeric",
+        // Votes are stored in Washington time, written as if it were UTC.
+        timeZone: "UTC",
       })
     : null;
 
+  const heading = (
+    <div className="flex items-center justify-between">
+      <h4 className="text-foreground text-base font-semibold">
+        {`${chamberName(rollCall)} Vote`}
+      </h4>
+      {dateStr && (
+        <span className="text-muted-foreground text-sm tabular-nums">
+          {dateStr}
+        </span>
+      )}
+    </div>
+  );
+
+  if (!outcome) {
+    return (
+      <div className="space-y-3">
+        {heading}
+        <p className="text-muted-foreground text-sm">
+          We don&rsquo;t have the full record of this vote yet.
+        </p>
+      </div>
+    );
+  }
+
+  const { yea, nay, present, notVoting } = outcome.tally;
+
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <h4 className="text-foreground text-base font-semibold">
-          {`${inferChamber(rollCall)} Vote`}
-        </h4>
-        {dateStr && (
-          <span className="text-muted-foreground text-sm tabular-nums">
-            {dateStr}
-          </span>
-        )}
-      </div>
+      {heading}
 
       <VoteBar
         segments={[
@@ -149,7 +147,7 @@ export function RollCallCard({ rollCall }: { rollCall: RollCallVote }) {
           { label: "Present", count: present, color: "bg-transparent" },
           { label: "Not Voting", count: notVoting, color: "bg-transparent" },
         ]}
-        total={total}
+        total={yea + nay + present + notVoting}
       />
 
       <div className="flex flex-wrap gap-3 text-sm tabular-nums">
@@ -181,11 +179,9 @@ export function RollCallCard({ rollCall }: { rollCall: RollCallVote }) {
 
       {/* Verdict — plain ink, states the position without adjectives.
           A failed roll call is never red. */}
-      {total > 0 && (
-        <p className="text-foreground text-sm tabular-nums">
-          {outcomeLine(rollCall.category, outcome, yea, nay)}
-        </p>
-      )}
+      <p className="text-foreground text-sm tabular-nums">
+        {outcomeLine(rollCall, outcome.result, yea, nay)}
+      </p>
     </div>
   );
 }
@@ -261,12 +257,14 @@ export function VoteOnBill({
   const publicTotal =
     getCount("For") + getCount("Against") + getCount("Abstain");
 
-  // Show only the latest vote per chamber
+  // Show only the latest vote per chamber that settled something. A step along
+  // the way isn't the bill's result.
   const latestRollCalls = (() => {
     if (!votes?.rollCalls?.length) return [];
     const byChamber = new Map<string, RollCallVote>();
     for (const rc of votes.rollCalls) {
-      const chamber = inferChamber(rc);
+      if (!settlesBill(rc)) continue;
+      const chamber = chamberName(rc);
       const existing = byChamber.get(chamber);
       if (
         !existing ||
@@ -279,13 +277,6 @@ export function VoteOnBill({
   })();
 
   const hasRollCalls = latestRollCalls.length > 0;
-
-  // Fallback: if no rollCalls but has legacy congressionalVotes
-  const hasLegacyCongressional =
-    !hasRollCalls &&
-    votes &&
-    votes.congressionalVotes.length > 0 &&
-    votes.congressionalVotes.reduce((sum, v) => sum + v.count, 0) > 0;
 
   return (
     <div className="space-y-4">
@@ -302,9 +293,7 @@ export function VoteOnBill({
         />
       )}
 
-      <div
-        className={`grid gap-6 ${hasRollCalls || hasLegacyCongressional ? "sm:grid-cols-2" : ""}`}
-      >
+      <div className={`grid gap-6 ${hasRollCalls ? "sm:grid-cols-2" : ""}`}>
         {/* Public vote */}
         <div className="space-y-4">
           {/* Kicker in Public Sans — the global h3 rule sets Archivo,
@@ -419,34 +408,9 @@ export function VoteOnBill({
             <h3 className="text-ink-muted font-sans text-[11px] font-bold tracking-[0.18em] uppercase">
               Official Votes
             </h3>
-            {latestRollCalls.map((rc, i) => (
-              <RollCallCard key={rc.rollCallNumber ?? i} rollCall={rc} />
+            {latestRollCalls.map((rc) => (
+              <RollCallCard key={rc.chamber} rollCall={rc} />
             ))}
-          </div>
-        )}
-
-        {/* Legacy fallback for old data without roll call info */}
-        {hasLegacyCongressional && (
-          <div className="space-y-4">
-            {(() => {
-              const legacyRollCall = {
-                rollCallNumber: null,
-                chamber: null,
-                votedAt: null,
-                // Legacy flat tally carries no category, so the card shows
-                // the raw numbers without asserting a pass/fail verdict.
-                category: null,
-                votes: votes!.congressionalVotes,
-              } as RollCallVote;
-              return (
-                <>
-                  <h3 className="text-ink-muted font-sans text-[11px] font-bold tracking-[0.18em] uppercase">
-                    {`${inferChamber(legacyRollCall)} Vote`}
-                  </h3>
-                  <RollCallCard rollCall={legacyRollCall} />
-                </>
-              );
-            })()}
           </div>
         )}
       </div>

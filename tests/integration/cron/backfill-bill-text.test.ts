@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/backfill-bill-text/route";
 import { pickBillHeadline } from "@/lib/bill-headline";
@@ -9,7 +9,19 @@ import { getTestPrisma } from "../db";
 import { seedBill } from "../fixtures";
 import { invokeCron } from "../invoke";
 
+const setClock = (iso: string) =>
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(iso) });
+
 describe("GET /api/cron/backfill-bill-text", () => {
+  // These are bills of the 119th Congress, which the job only follows until
+  // ENDED_CONGRESS_DAYS after Jan 3 2027.
+  beforeEach(() => {
+    setClock("2026-12-29T15:00:00Z");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("rejects missing auth", async () => {
     const res = await invokeCron(GET, { auth: null });
     expect(res.status).toBe(401);
@@ -137,6 +149,22 @@ describe("GET /api/cron/backfill-bill-text", () => {
     expect(after.get(triedLongAgo.id)).toBeGreaterThan(recent);
     expect(after.get(neverTried.id)).toBeGreaterThan(recent);
     expect(after.get(current.id)).toBeGreaterThan(recent);
+  });
+
+  it("keeps asking for the text of a Congress that has only just ended", async () => {
+    // Introduced on Dec 21 2026. Texts take a week or two to be published.
+    const late = await seedBill({ billId: "house_bill-11604-119" });
+    const triedOn = async (iso: string) => {
+      setClock(iso);
+      await getTestPrisma().bill.update({
+        where: { id: late.id },
+        data: { textFetchAttemptedAt: new Date(Date.now() - 86_400_000) },
+      });
+      return (await (await invokeCron(GET)).json()).processed;
+    };
+    expect(await triedOn("2027-01-06T12:00:00Z")).toBe(1);
+    expect(await triedOn("2027-04-02T12:00:00Z")).toBe(1);
+    expect(await triedOn("2027-04-04T12:00:00Z")).toBe(0);
   });
 
   it("runs a concurrent batch on one shared client without disconnecting it", async () => {
@@ -443,6 +471,29 @@ describe("GET /api/cron/backfill-bill-text", () => {
           versionDate: new Date("2025-01-03T05:00:00Z"),
         });
       });
+
+      it("takes the name of an enrolled bill, which Congress.gov doesn't date", async () => {
+        // S. 1071, the defense bill for 2026, was called "enr" on its page.
+        // Nothing has happened to it since we read it, so what brings it back
+        // is that this is the first run under the rules that name it.
+        const { id } = await seedIntroducedCopy({
+          currentStatus: "enacted_signed",
+          latestActionDate: new Date("2025-12-18"),
+        });
+        const sent = new Date("2026-12-04T12:00:00Z");
+        await getTestPrisma().billTextVersion.updateMany({
+          where: { billId: id },
+          data: { versionCode: "enr", versionType: "enr", versionDate: sent },
+        });
+        mockRewrittenBill();
+
+        await invokeCron(GET);
+
+        expect((await reload(id)).textVersions.at(-1)).toMatchObject({
+          versionType: "Enrolled Bill",
+          versionDate: sent,
+        });
+      });
     });
 
     it("leaves room in the batch for bills with no text", async () => {
@@ -470,6 +521,220 @@ describe("GET /api/cron/backfill-bill-text", () => {
         "passed_bill",
         "passed_bill",
       ]);
+    });
+  });
+
+  describe("texts from before the parser was repaired", () => {
+    const API = "https://api.congress.gov/v3/bill/119/s/254";
+    const file = (code: string) =>
+      `https://www.congress.gov/119/bills/s254/BILLS-119s254${code}.xml`;
+
+    // S. 254, down to the first of its definitions. The old parser skipped
+    // <quoted-block>, so this is where the copy we stored in April stopped.
+    const CUT =
+      "Section 1. Short title\nThis Act may be cited as the ARTIST Act.\n\n" +
+      "Section 2. Alaska Native handicrafts\nSection 101(b) of the Marine Mammal Protection Act Of 1972 (16 U.S.C. 1371(b)) is amended to read as follows:";
+    const WHOLE =
+      CUT +
+      "\n\nSection 2. Alaska Native handicrafts > (b) Exemption for Alaskan Natives > (1) Definitions\nIn this subsection:";
+    const XML = `<bill><legis-body><section id="s1"><enum>1.</enum><header>Short title</header><text>This Act may be cited as the ARTIST Act.</text></section><section id="s2"><enum>2.</enum><header>Alaska Native handicrafts</header><text>Section 101(b) of the Marine Mammal Protection Act Of 1972 (16 U.S.C. 1371(b)) is amended to read as follows:</text><quoted-block id="q1"><subsection id="ss1"><enum>(b)</enum><header>Exemption for Alaskan Natives</header><paragraph id="p1"><enum>(1)</enum><header>Definitions</header><text>In this subsection:</text></paragraph></subsection></quoted-block></section></legis-body></bill>`;
+
+    /** The enrolled bill, with a word more to tell it by. */
+    const enrolled = (text: string) =>
+      text.replace("the ARTIST Act", "the enrolled ARTIST Act");
+
+    /** Congress.gov's side. Returns the texts we ask it for. */
+    function mockS254(codes: string[]) {
+      const downloads: string[] = [];
+      const listed = {
+        is: ["Introduced in Senate", "2025-01-24T05:00:00Z"],
+        es: ["Engrossed in Senate", "2025-10-08T04:00:00Z"],
+        enr: ["Enrolled Bill", null],
+      } as Record<string, [string, string | null]>;
+      server.use(
+        http.get(API, () =>
+          HttpResponse.json({
+            bill: { latestAction: { actionDate: "2026-06-12" } },
+          }),
+        ),
+        ...["titles", "cosponsors", "summaries"].map((part) =>
+          http.get(`${API}/${part}`, () => HttpResponse.json({ [part]: [] })),
+        ),
+        http.get(`${API}/text`, () =>
+          HttpResponse.json({
+            textVersions: [
+              ...codes.map((code) => ({
+                type: listed[code][0],
+                date: listed[code][1],
+                formats: [{ type: "Formatted XML", url: file(code) }],
+              })),
+              {
+                type: "Public Law",
+                date: "2026-06-13T03:59:59Z",
+                formats: [
+                  {
+                    type: "Formatted XML",
+                    url: "https://www.congress.gov/119/plaws/publ99/PLAW-119publ99_uslm.xml",
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+        ...codes.map((code) =>
+          http.get(file(code), () => {
+            downloads.push(code);
+            return HttpResponse.text(code === "enr" ? enrolled(XML) : XML);
+          }),
+        ),
+      );
+      return downloads;
+    }
+
+    /** The bill, settled and read on Dec 20, with these texts since April. */
+    async function seedS254(texts: Record<string, string>) {
+      const read = new Date("2026-12-20T08:00:00Z");
+      const newest = Object.values(texts).at(-1);
+      const bill = await seedBill({
+        billId: "senate_bill-254-119",
+        currentStatus: "enacted_signed",
+        latestActionDate: new Date("2026-06-12"),
+        textFetchAttemptedAt: read,
+        contentReadAt: read,
+        fullText: newest,
+      });
+      await getTestPrisma().billTextVersion.createMany({
+        data: Object.entries(texts).map(([versionCode, fullText], i) => ({
+          billId: bill.id,
+          versionCode,
+          versionType: versionCode,
+          versionDate: new Date(Date.UTC(2025, i, 1)),
+          createdAt: new Date("2026-04-09T10:00:00Z"),
+          fullText,
+          textLength: fullText.length,
+          changeSummary: `What changed in ${versionCode}.`,
+          sectionCaptions: [{ sectionId: "section-1", caption: "The name." }],
+        })),
+      });
+      return bill;
+    }
+
+    const texts = async (billId: number) => {
+      const rows = await getTestPrisma().billTextVersion.findMany({
+        where: { billId },
+        orderBy: { versionDate: "asc" },
+      });
+      return Object.fromEntries(rows.map((v) => [v.versionCode, v]));
+    };
+    const fullText = async (id: number) =>
+      (await getTestPrisma().bill.findUniqueOrThrow({ where: { id } }))
+        .fullText;
+
+    it("gives S. 254 the rest of its text, and the one that was signed", async () => {
+      const { id } = await seedS254({ is: WHOLE, es: CUT });
+      await getTestPrisma().billAction.create({
+        data: {
+          billId: id,
+          actionDate: new Date("2026-06-08"),
+          text: "Presented to President.",
+        },
+      });
+      const downloads = mockS254(["enr", "es", "is"]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body).toMatchObject({ ok: true, processed: 1, changed: 1 });
+
+      const { is, es, enr } = await texts(id);
+      expect(es).toMatchObject({
+        fullText: WHOLE,
+        textLength: WHOLE.length,
+        versionType: "Engrossed in Senate",
+        versionDate: new Date("2025-10-08T04:00:00Z"),
+      });
+      expect(enr).toMatchObject({
+        fullText: enrolled(WHOLE),
+        versionType: "Enrolled Bill",
+        versionDate: new Date("2026-06-08T12:00:00Z"),
+      });
+      expect(await fullText(id)).toBe(enrolled(WHOLE));
+
+      // Nothing written from the cut text is left: its captions, and the bill's
+      // change summaries, each of which compares two versions.
+      expect([is, es, enr].map((v) => v.changeSummary)).toEqual([
+        null,
+        null,
+        null,
+      ]);
+      expect(es.sectionCaptions).toBeNull();
+      expect(is.sectionCaptions).not.toBeNull();
+
+      // Checked once.
+      expect(downloads.splice(0)).toEqual(["is", "es", "enr"]);
+      setClock("2026-12-29T23:00:00Z");
+      expect(await (await invokeCron(GET)).json()).toMatchObject({
+        processed: 0,
+      });
+      expect(downloads).toEqual([]);
+    });
+
+    it("replaces Bill.fullText when the cut text was the newest", async () => {
+      const { id } = await seedS254({ es: CUT });
+      mockS254(["es"]);
+      await invokeCron(GET);
+      expect(await fullText(id)).toBe(WHOLE);
+    });
+
+    it("writes nothing when the text is the same", async () => {
+      const { id } = await seedS254({ es: WHOLE });
+      const downloads = mockS254(["es"]);
+      await invokeCron(GET);
+      expect(downloads).toEqual(["es"]);
+      const { es } = await texts(id);
+      expect(es.fullText).toBe(WHOLE);
+      expect(es.changeSummary).toBe("What changed in es.");
+      expect(es.sectionCaptions).not.toBeNull();
+    });
+
+    it("doesn't download what was read again in April, or was never parsed", async () => {
+      // In April every text that said "the following" was emptied and read
+      // again. A page stored as it came never went through a parser.
+      const { id } = await seedS254({
+        is: "Section 1. In general\nSection 2 is amended by adding the following:",
+        es: "<html><body><pre>AN ACT To amend</pre></body></html>",
+      });
+      const downloads = mockS254(["es", "is"]);
+      await invokeCron(GET);
+      expect(downloads).toEqual([]);
+      const { es, is } = await texts(id);
+      const checked = new Date("2026-12-29T15:00:00Z");
+      expect([es.createdAt, is.createdAt]).toEqual([checked, checked]);
+    });
+
+    it("keeps the text it has, and asks again, when it can't download one", async () => {
+      const { id } = await seedS254({ es: CUT });
+      mockS254(["es"]);
+      server.use(
+        http.get(file("es"), () => new HttpResponse(null, { status: 404 })),
+      );
+      await invokeCron(GET);
+      expect((await texts(id)).es).toMatchObject({
+        fullText: CUT,
+        changeSummary: "What changed in es.",
+      });
+      expect(await fullText(id)).toBe(CUT);
+      const later = new Date("2026-12-29T22:00:00Z");
+      const due = await findChangedBills(getTestPrisma(), 1, later);
+      expect(due.map((b) => b.id)).toEqual([id]);
+    });
+
+    it("stops asking about a text Congress.gov no longer lists", async () => {
+      // S.Res. 532 holds an "Agreed to Senate" text that has gone from the list.
+      const { id } = await seedS254({ ats: CUT, enr: enrolled(WHOLE) });
+      mockS254(["enr"]);
+      await invokeCron(GET);
+      expect((await texts(id)).ats.fullText).toBe(CUT);
+      const later = new Date("2026-12-29T22:00:00Z");
+      expect(await findChangedBills(getTestPrisma(), 1, later)).toEqual([]);
     });
   });
 });

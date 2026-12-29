@@ -534,6 +534,7 @@ describe("evaluateBillStatusLag", () => {
     votedAt: votedHoursAgo(28.5),
     yea: 419,
     nay: 4,
+    unread: false,
     ...overrides,
   });
 
@@ -554,7 +555,7 @@ describe("evaluateBillStatusLag", () => {
     expect(at(25)).toHaveLength(1);
   });
 
-  it("ignores votes that failed", () => {
+  it("ignores votes that failed, once we've read them", () => {
     expect(
       evaluateBillStatusLag(NOW, [
         vote({ category: "passage_suspension", yea: 212, nay: 206 }),
@@ -568,13 +569,29 @@ describe("evaluateBillStatusLag", () => {
     ).toEqual([]);
   });
 
+  it("flags a vote we haven't read, whichever way it went", () => {
+    // H.R. 11244 fell short of two-thirds on Dec 16 2026. A vote that failed
+    // changes a bill's status too, so not having read it is still a fault.
+    const breaches = evaluateBillStatusLag(NOW, [
+      vote({
+        billId: "house_bill-11244-119",
+        category: "passage_suspension",
+        yea: 205,
+        nay: 216,
+        unread: true,
+      }),
+    ]);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].detail).toContain("house_bill-11244-119");
+  });
+
   it("ignores votes older than the lookback", () => {
     expect(
       evaluateBillStatusLag(NOW, [vote({ votedAt: hoursAgo(24 * 15) })]),
     ).toEqual([]);
   });
 
-  it("lists each bill once, by its latest passing vote", () => {
+  it("lists each bill once, by its latest vote", () => {
     const breaches = evaluateBillStatusLag(NOW, [
       vote({ rollCallNumber: 300, votedAt: votedHoursAgo(40) }),
       vote({ rollCallNumber: 333 }),
@@ -724,6 +741,15 @@ describe("evaluateBillContentLag", () => {
     expect(at(73)).toHaveLength(1);
     expect(at(13 * DAY)).toHaveLength(1);
     expect(at(15 * DAY)).toEqual([]);
+  });
+
+  it("counts from when we worked the statuses out again, if that was later", () => {
+    // Which changes them without a new read of the bill's actions.
+    const rechecked = (h: number) =>
+      evaluateBillContentLag(NOW, [bill({})], hoursAgo(h));
+    expect(rechecked(1)).toEqual([]);
+    expect(rechecked(71)).toEqual([]);
+    expect(rechecked(73)).toHaveLength(1);
   });
 
   it("counts from when we learned the status, if that was later", () => {

@@ -12,7 +12,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Search, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { partyLetter } from "@/lib/representative-utils";
+import {
+  chamberLabel,
+  partyLetter,
+  seatCode,
+} from "@/lib/representative-utils";
 import { getTopicForPolicyArea } from "@/lib/topic-mapping";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { billHref } from "@/lib/bills/url";
@@ -455,12 +459,12 @@ interface RepRowProps {
 }
 
 function RepRow({ id, rep, active, onMouseEnter, onSelect }: RepRowProps) {
-  const chamberAndDistrict =
-    rep.chamber === "senator"
-      ? `Senator · ${rep.state}`
-      : rep.district
-        ? `Representative · ${rep.state}-${rep.district}`
-        : `Representative · ${rep.state}`;
+  const chamberAndDistrict = [
+    chamberLabel(rep.chamber, rep.state),
+    seatCode(rep.state, rep.district),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <Link

@@ -1,224 +1,157 @@
-import type { Signal } from "./types";
-import { formatEtTime } from "./format";
+import { easternTime } from "./format";
+import { addDays } from "./schedule";
+import type { FloorReport, Meeting } from "./types";
 
 /**
- * Senate floor-activity ("PAIL") scraper.
+ * What the Senate's floor page ("PAIL") says about the Senate's last and next
+ * meetings.
  *
  * URL: https://www.senate.gov/legislative/floor_activity_pail.htm
  *
- * The page is a sparse HTML fragment with per-day sections of the form:
+ * The page lists two meetings, in prose:
  *
- *   Monday, Apr 20, 2026
- *     - Convened at 3:00 p.m.
- *     - ...
- *     - Adjourned at 6:14 p.m.
+ *   Thursday, Dec 31, 2026
+ *     Convene for a pro forma session at 12:00 p.m.
+ *   Previous Meeting
+ *   Monday, Dec 28, 2026
+ *     The Senate convened at 1:00 p.m. for a pro forma session.
  *
- * There's no machine-readable feed, but the structure is stable enough for
- * a regex scrape against ET calendar day. If the PAIL doesn't have a
- * section for today at all → Senate is not in session today → recess.
+ * It's edited by hand, and only once a meeting is over. So while the Senate
+ * sits, the first entry goes on saying "Convene at 10:00 a.m.", overnight too.
+ * Days are usually padded ("Jan 05") but not always, and in 2024 the time came
+ * first ("9:30 a.m.: Convene for a pro forma session.").
  *
- * Like the Clerk scraper, every failure mode returns null so the waterfall
- * falls through to vote recency + calendar.
+ * Like the Clerk reader, every failure mode returns null and the status falls
+ * back on votes and the calendar.
  */
 
 const FETCH_TIMEOUT_MS = 10_000;
 const USER_AGENT = "Govroll/1.0 (+https://govroll.com; civic transparency)";
 const URL_PAIL = "https://www.senate.gov/legislative/floor_activity_pail.htm";
 
-export async function getSenatePailSignal(
-  now: Date = new Date(),
-): Promise<Signal | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+/** The longest sitting of 2025-26 ran about 35 hours. A first entry due longer
+ *  ago than this means the page has been left behind. */
+const PAGE_STALE_MS = 48 * 60 * 60 * 1000;
 
-  let html: string;
+/** A Senate roll call takes at least 15 minutes, so a shorter meeting had none.
+ *  The page doesn't always call one a pro forma session: on Feb 19, 2026 it had
+ *  the Senate convening at 2:00 p.m. and adjourning at 2:00 p.m. */
+const SHORTEST_VOTE_MS = 15 * 60 * 1000;
+
+export async function getSenateFloorReport(
+  now: Date = new Date(),
+): Promise<FloorReport | null> {
   try {
     const res = await fetch(URL_PAIL, {
-      signal: controller.signal,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       headers: { "User-Agent": USER_AGENT, Accept: "text/html" },
       cache: "no-store",
     });
-    if (!res.ok) return null;
-    html = await res.text();
+    return res.ok ? readSenatePage(await res.text(), now) : null;
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
+}
 
-  if (!html || html.length < 200) return null;
+const HEADING =
+  /(?:Sun|Mon|Tues|Wednes|Thurs|Fri|Satur)day, ([A-Z][a-z]{2})[a-z]* (\d{1,2}), (\d{4})/g;
+const TIME = String.raw`(\d{1,2}:\d{2} [ap]\.m\.)`;
+const FIRST_TIME = new RegExp(TIME);
+const CONVENED = new RegExp(`convened at ${TIME}`);
+/** "adjourned at 6:28 p.m.", "adjourned on Dec 20 at 4:24 a.m." or, as it was
+ *  written until early 2025, "adjourned at 1:24 a.m. on Saturday, December 21". */
+const ADJOURNED = new RegExp(
+  String.raw`(?:adjourned|recessed)(?: sine die)?(?: on \w+ (\d+))? at ${TIME}(?: on \w+day, \w+ (\d+))?`,
+);
 
-  const text = stripTags(html);
-  const today = formatPailDateHeading(now);
-  const section = extractDateSection(text, today);
-  if (!section) {
+/** Exported for tests. */
+export function readSenatePage(html: string, now: Date): FloorReport | null {
+  const [upcoming, previous] = pageText(html).split("Previous Meeting");
+  if (previous === undefined) return null;
+
+  const first = entry(upcoming, -1);
+  const time = first?.text.match(FIRST_TIME);
+  if (!first || !time) return null;
+  const at = easternTime(first.day, clock(time[1]));
+  const proForma = /pro forma/i.test(first.text);
+
+  if (at > now) {
     return {
-      status: "recess",
-      observedAt: null,
-      detail: "Senate not listed on today's floor calendar",
       source: "senate_pail",
+      latest: previousMeeting(previous),
+      next: { at, proForma },
     };
   }
+  if (now.getTime() - at.getTime() > PAGE_STALE_MS) return null;
+  return {
+    source: "senate_pail",
+    latest: { convenedAt: at, adjournedAt: null, proForma, sineDie: false },
+    next: null,
+  };
+}
 
-  const convened = matchTime(section, /convened\s+at\s+([0-9:apm.\s]+)/i, now);
-  const adjourned = matchTime(
-    section,
-    /adjourned\s+at\s+([0-9:apm.\s]+)/i,
-    now,
-  );
+function previousMeeting(text: string): Meeting | null {
+  const last = entry(text, 0);
+  const convened = last?.text.match(CONVENED);
+  if (!last || !convened) return null;
+  const convenedAt = easternTime(last.day, clock(convened[1]));
+  const sineDie = /sine die/i.test(last.text);
+  const proForma = /pro forma/i.test(last.text);
 
-  if (convened && !adjourned) {
-    return {
-      status: "in_session",
-      observedAt: convened,
-      detail: "Senate convened — floor in session",
-      source: "senate_pail",
-    };
+  const adjourned = last.text.match(ADJOURNED);
+  if (!adjourned) {
+    // The page gives no closing time for a pro forma session. For any other
+    // meeting there's no telling when it ended.
+    return proForma
+      ? { convenedAt, adjournedAt: convenedAt, proForma, sineDie }
+      : null;
   }
-
-  if (convened && adjourned) {
-    const durationMs = adjourned.getTime() - convened.getTime();
-    if (durationMs >= 0 && durationMs < 30 * 60 * 1000) {
-      return {
-        status: "pro_forma",
-        observedAt: adjourned,
-        detail: "Pro forma session — gavelled in and out",
-        source: "senate_pail",
-      };
-    }
-    return {
-      status: "adjourned_today",
-      observedAt: adjourned,
-      detail: "Senate adjourned for the day",
-      source: "senate_pail",
-    };
-  }
-
-  // PAIL uses bare "Convene at 3:00 p.m." (future tense, no 'd') for days
-  // the Senate is scheduled to meet but hasn't gaveled in yet. Without this
-  // branch we fall through to null → unknown and the pill reads "Status
-  // unavailable" every morning before convene.
-  //
-  // We emit `pre_session` (not `recess`) so compute.ts can surface the
-  // scheduled convene time as the next transition — otherwise the popover
-  // reads "Recess · Returns Wed, Apr 29" while detail says "convenes at 10
-  // a.m." today, which contradicts itself.
-  //
-  // Past-due case: once the scheduled time has elapsed, treat the chamber as
-  // in_session. The PAIL is hand-maintained — its update from "Convene at"
-  // (future) to "Convened at" (past, with the 'd') lags the actual gavel by
-  // minutes, sometimes tens of minutes. Citizens read "Was scheduled for
-  // 10:00 a.m. ET" past 10:00 as broken or stale, not as legitimate caution.
-  // The Senate convenes essentially every scheduled day; trusting the
-  // schedule + wall clock is the right default. If the chamber actually
-  // doesn't convene (rare), the next PAIL refresh — once it appends
-  // "Adjourned at …" — flips us to `adjourned_today`; if they cancel
-  // outright, the day rolls over and tomorrow's section takes over.
-  const scheduled = matchTime(
-    section,
-    /\bconvene\s+at\s+([0-9:apm.\s]+)/i,
-    now,
-  );
-  if (scheduled) {
-    const upcoming = scheduled.getTime() > now.getTime();
-    if (upcoming) {
-      return {
-        status: "pre_session",
-        observedAt: null,
-        detail: `Senate convenes at ${formatEtTime(scheduled)} ET`,
-        source: "senate_pail",
-        scheduledConveneAt: scheduled,
-      };
-    }
-    return {
-      status: "in_session",
-      observedAt: scheduled,
-      detail: `Senate convened at ${formatEtTime(scheduled)} ET`,
-      source: "senate_pail",
-    };
-  }
-
-  return null;
+  const [, dateBefore, time, dateAfter] = adjourned;
+  const date = Number(dateBefore ?? dateAfter ?? 0);
+  // A sitting can run into another day, which the page doesn't always name.
+  const adjournedAt = [0, 1, 2, 3]
+    .map((n) => addDays(last.day, n))
+    .filter((day) => !date || Number(day.slice(8)) === date)
+    .map((day) => easternTime(day, clock(time)))
+    .find((at) => at >= convenedAt);
+  if (!adjournedAt) return null;
+  const length = adjournedAt.getTime() - convenedAt.getTime();
+  return {
+    convenedAt,
+    adjournedAt,
+    proForma: proForma || length < SHORTEST_VOTE_MS,
+    sineDie,
+  };
 }
 
-/** "Monday, Apr 20, 2026" — how the PAIL page labels each day section. */
-function formatPailDateHeading(now: Date): string {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    weekday: "long",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(now);
+/** One dated entry (0 the first, -1 the last): its day and what it says. */
+function entry(
+  text: string,
+  index: 0 | -1,
+): { day: string; text: string } | null {
+  const heading = [...text.matchAll(HEADING)].at(index);
+  if (!heading) return null;
+  const month = "JanFebMarAprMayJunJulAugSepOctNovDec".indexOf(heading[1]) / 3;
+  return {
+    day: [
+      heading[3],
+      String(month + 1).padStart(2, "0"),
+      heading[2].padStart(2, "0"),
+    ].join("-"),
+    text: text.slice(heading.index + heading[0].length).slice(0, 400),
+  };
 }
 
-function extractDateSection(text: string, heading: string): string | null {
-  const idx = text.indexOf(heading);
-  if (idx < 0) return null;
-  // Take ~2000 chars after the heading — sections are short. Stop at the
-  // next day heading if one appears, to avoid bleeding into adjacent days.
-  const rest = text.slice(idx + heading.length, idx + heading.length + 4000);
-  const nextHeading = rest.match(
-    /(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),\s+[A-Z][a-z]+\s+\d+,\s+\d{4}/,
-  );
-  return nextHeading ? rest.slice(0, rest.indexOf(nextHeading[0])) : rest;
+/** "1:05 p.m." → "13:05" */
+function clock(time: string): string {
+  const [hour, rest] = time.split(":");
+  const pm = rest.includes("p");
+  return `${String((Number(hour) % 12) + (pm ? 12 : 0)).padStart(2, "0")}:${rest.slice(0, 2)}`;
 }
 
-function matchTime(section: string, re: RegExp, now: Date): Date | null {
-  const m = section.match(re);
-  if (!m) return null;
-  return parseEtTime(m[1], now);
-}
-
-/**
- * Parse "3:00 p.m." / "10:58 a.m." as a Date in US Eastern time for the
- * same calendar day as `reference`.
- */
-function parseEtTime(raw: string, reference: Date): Date | null {
-  const cleaned = raw.replace(/\s+/g, " ").trim().toLowerCase();
-  const m = cleaned.match(/(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/);
-  if (!m) return null;
-  let hour = parseInt(m[1], 10);
-  const minute = m[2] ? parseInt(m[2], 10) : 0;
-  const ampm = m[3].replace(/\./g, "");
-  if (ampm === "pm" && hour !== 12) hour += 12;
-  if (ampm === "am" && hour === 12) hour = 0;
-
-  // Build an ET wall-clock time and convert to UTC. Cheapest portable way
-  // without pulling in a tz lib: compute the ET offset for `reference`
-  // and apply it.
-  const etParts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/New_York",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(reference);
-  const y = etParts.find((p) => p.type === "year")?.value;
-  const mo = etParts.find((p) => p.type === "month")?.value;
-  const d = etParts.find((p) => p.type === "day")?.value;
-  if (!y || !mo || !d) return null;
-
-  // Two anchors for the same wall-clock moment: one interpreted as UTC,
-  // one interpreted as ET. The delta is the ET offset on that date (handles
-  // DST transitions correctly).
-  const asUtc = new Date(`${y}-${mo}-${d}T${pad(hour)}:${pad(minute)}:00Z`);
-  const etStr = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(asUtc);
-  const [etHour, etMinute] = etStr.split(":").map((s) => parseInt(s, 10));
-  const offsetMinutes = hour * 60 + minute - (etHour * 60 + etMinute);
-  return new Date(asUtc.getTime() + offsetMinutes * 60_000);
-}
-
-function pad(n: number): string {
-  return n.toString().padStart(2, "0");
-}
-
-function stripTags(html: string): string {
+function pageText(html: string): string {
   return html
+    .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " ")

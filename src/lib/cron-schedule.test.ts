@@ -42,14 +42,6 @@ describe("currentSlot", () => {
       at("2026-12-02T03:00:00Z"),
     );
   });
-
-  it("puts fetch-representatives on Mondays at 10:00 UTC", () => {
-    const spec = CRON_JOBS.find((j) => j.name === "fetch-representatives")!;
-    // Wednesday Dec 2 2026 → the Monday before.
-    const slot = currentSlot(at("2026-12-02T12:00:00Z"), spec);
-    expect(slot).toEqual(at("2026-11-30T10:00:00Z"));
-    expect(slot.getUTCDay()).toBe(1);
-  });
 });
 
 describe("dueJobs", () => {
@@ -149,6 +141,21 @@ describe("CRON_JOBS", () => {
     for (let i = 1; i < chain.length; i++) {
       expect(byName.get(chain[i])?.after).toContain(chain[i - 1]);
     }
+  });
+
+  it("updates the list of members whenever it reads votes", () => {
+    // On Jan 4 2025 an hour's votes seated 56 new members of the House, and
+    // the people they replaced stayed until the roster job's next run.
+    const slots = ["fetch-votes", "fetch-representatives"].map((name) =>
+      currentSlot(
+        at("2027-01-04T04:02:00Z"),
+        CRON_JOBS.find((j) => j.name === name)!,
+      ),
+    );
+    expect(slots).toEqual([
+      at("2027-01-04T04:00:00Z"),
+      at("2027-01-04T04:00:00Z"),
+    ]);
   });
 
   it("has a route and a tick handler for every job", () => {

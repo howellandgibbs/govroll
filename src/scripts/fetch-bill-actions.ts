@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { readBillHistory } from "../lib/bill-events";
 import { fetchBillActions } from "../lib/congress-api";
 import { parseBillId } from "../lib/parse-bill-id";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
@@ -90,7 +91,7 @@ export async function fetchBillActionsFunction(
         const correctedStatus = reconcileStatus(
           bill.currentStatus,
           bill.billType,
-          actions,
+          readBillHistory(bill.billType, actions),
         );
 
         if (correctedStatus && correctedStatus !== bill.currentStatus) {

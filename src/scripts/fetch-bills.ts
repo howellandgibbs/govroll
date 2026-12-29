@@ -1,7 +1,8 @@
 import "dotenv/config";
 import {
-  fetchBillIntroducedDate,
+  fetchBillRecord,
   fetchCongressBillsByUpdate,
+  isQuotaError,
   isTransientCongressError,
   type CongressListBill,
 } from "../lib/congress-api";
@@ -207,7 +208,7 @@ export async function fetchBillsFunction(
           }
         }
       } catch (err) {
-        // The CREATE path calls fetchBillIntroducedDate, which re-throws a 429
+        // The CREATE path calls fetchBillRecord, which re-throws a 429
         // (it must not launder a quota outage into a missing date). Handle it
         // here the same way as the list-fetch above: a transient upstream stop
         // is clean and resumable, an abort is the deadline, anything else is a
@@ -260,8 +261,16 @@ function toCongressIso(d: Dayjs): string {
   return d.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
-export async function fetchSpecificBills(billIds: string[]): Promise<void> {
+/**
+ * Create or update these bills, one at a time. One that Congress.gov doesn't
+ * have is skipped. One that fails doesn't stop the others; its error is among
+ * those returned.
+ */
+export async function fetchSpecificBills(
+  billIds: string[],
+): Promise<unknown[]> {
   console.log(`Fetching ${billIds.length} specific bills:`, billIds);
+  const errors: unknown[] = [];
   for (const billId of billIds) {
     try {
       const synthetic = await buildListBillFromBillId(billId);
@@ -273,8 +282,10 @@ export async function fetchSpecificBills(billIds: string[]): Promise<void> {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.error(`Error fetching bill ${billId}:`, msg);
+      errors.push(error);
     }
   }
+  return errors;
 }
 
 async function buildListBillFromBillId(
@@ -288,29 +299,30 @@ async function buildListBillFromBillId(
   const congress = parseInt(congressStr, 10);
   if (!apiBillType || !number || !congress) return null;
 
-  const introducedDate = await fetchBillIntroducedDate(
-    congress,
-    apiBillType,
-    number,
-  );
-  if (!introducedDate) return null;
+  const bill = await fetchBillRecord(congress, apiBillType, number);
+  if (!bill?.introducedDate) return null;
+  const { introducedDate } = bill;
 
   const congressType = Object.entries(CONGRESS_TYPE_TO_GOVTRACK).find(
     ([, v]) => v === govTrackType,
   )?.[0];
   if (!congressType) return null;
 
-  // Synthetic list-shaped record so the CLI path can reuse upsertBillFromList.
-  // Title is left as a placeholder — the refresh-bill-metadata cron will fill
-  // in the real title from /bill/{c}/{t}/{n}/titles on its next pass.
+  // List-shaped, so the CLI path can reuse upsertBillFromList. The title has to
+  // be the real one: only this script writes titles, and the change feed won't
+  // bring back a bill of an earlier Congress.
   return {
     congress,
     number: numberStr,
     type: congressType,
     originChamberCode: govTrackType.startsWith("house") ? "H" : "S",
-    title: "(pending refresh)",
-    updateDate: introducedDate,
-    latestAction: { actionDate: introducedDate, text: "Introduced" },
+    title: bill.title ?? "(pending refresh)",
+    introducedDate,
+    updateDate: bill.updateDate ?? introducedDate,
+    latestAction: bill.latestAction ?? {
+      actionDate: introducedDate,
+      text: "Introduced",
+    },
   };
 }
 
@@ -361,8 +373,8 @@ async function upsertBillFromList(
     // inbound and free, but every write counts against Cloud Run's 1 GB free
     // egress.
     const latestActionText = listBill.latestAction?.text ?? null;
-    // Only ever moves forward: the CLI's synthetic record carries the bill's
-    // introduction date as its updateDate.
+    // Only ever moves forward: the CLI's record falls back to the bill's
+    // introduction date.
     const congressUpdatedAt = laterOf(
       existing.congressUpdatedAt,
       parseFeedDate(listBill.updateDate),
@@ -394,12 +406,19 @@ async function upsertBillFromList(
 
   // CREATE — list endpoint omits introducedDate. One extra detail call per
   // truly-new bill (chunked at UPSERT_CONCURRENCY so we don't burst the API).
-  let introducedDateStr = await fetchBillIntroducedDate(
-    listBill.congress,
-    apiBillType,
-    number,
-    signal,
-  );
+  let { introducedDate: introducedDateStr } = listBill;
+  if (!introducedDateStr) {
+    const record = await fetchBillRecord(
+      listBill.congress,
+      apiBillType,
+      number,
+      signal,
+    ).catch((error: unknown) => {
+      if (isQuotaError(error)) throw error;
+      return null;
+    });
+    introducedDateStr = record?.introducedDate;
+  }
   // Fall back to latestAction.actionDate if the detail endpoint errored —
   // we'd rather create the row with an approximate date than skip a fresh
   // bill on a transient 5xx.

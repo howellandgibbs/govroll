@@ -1,4 +1,5 @@
 // Shared types used across client and server
+import type { RollCallResult, SetAsideMotion } from "@/lib/roll-call-result";
 
 export type MomentumTier =
   | "DEAD"
@@ -86,9 +87,9 @@ export interface RepresentativeInfo {
   imageUrl: string | null;
   link: string | null;
   phone: string | null;
-  /** End of current term (Jan 3 of an odd year). Drives the next-election
-   * countdown. Date when read straight from the DB (server components),
-   * ISO string when it crosses an API boundary. */
+  /** End of the current term, or the day a former member left — see
+   * termLine(). Date when read straight from the DB (server components), ISO
+   * string when it crosses an API boundary. */
   termEnd?: string | Date | null;
 }
 
@@ -97,6 +98,10 @@ export interface RepVoteHistoryEntry {
   rollCallNumber: number | null;
   chamber: string | null;
   votedAt: string | null;
+  // Newer than the rest: just after a deploy a browser can hold a response
+  // that lacks them.
+  category?: string | null;
+  motion?: SetAsideMotion | null;
 }
 
 export interface RepCosponsorship {
@@ -112,28 +117,14 @@ export interface RepresentativeWithVote extends RepresentativeInfo {
    * "veto_override", "amendment", "procedural", "cloture", "nomination",
    * or null. Used by the UI to label non-passage votes with context. */
   voteCategory: string | null;
+  /** Set when the vote was to put the bill itself aside. Like `voteChamber`,
+   * newer than the rest, so a browser can hold a response without it. */
+  voteMotion?: SetAsideMotion | null;
+  /** Where they cast it. A new senator may have voted in the House. */
+  voteChamber?: string | null;
   voteDate: string | null;
   voteHistory: RepVoteHistoryEntry[] | null;
   cosponsorship: RepCosponsorship | null;
-}
-
-export type ChamberName = "house" | "senate";
-
-export type ChamberPassageStatus =
-  | "passed_with_rollcall"
-  | "passed_without_rollcall"
-  | "rejected"
-  | "pending";
-
-export type ChamberRejectionReason = "passage" | "cloture" | "suspension";
-
-export interface ChamberPassageInfo {
-  chamber: ChamberName;
-  status: ChamberPassageStatus;
-  passageRollCallCount: number;
-  proceduralRollCallCount: number;
-  /** Only set when status === "rejected". */
-  rejectionReason?: ChamberRejectionReason;
 }
 
 export interface VersionInfo {
@@ -147,12 +138,13 @@ export interface RollCallVote {
   rollCallNumber: number | null;
   chamber: string | null;
   votedAt: string | null;
-  /** Raw GovTrack vote category ("passage", "cloture", "passage_suspension",
-   * "amendment", …) or null. The card needs it to apply the right pass/fail
-   * threshold — a 55-45 cloture fails (needs 60) but looks like a simple
-   * majority. See {@link rollCallOutcome} in src/lib/votes.ts. */
+  /** Raw GovTrack vote category ("passage", "passage_suspension",
+   * "veto_override", …) or null. */
   category: string | null;
   votes: { vote: string; count: number }[];
+  /** What the chamber's clerk wrote. Null until we've read it, and missing
+   * from a response a browser got before we sent it. */
+  result?: RollCallResult | null;
 }
 
 export interface VoteAggregation {

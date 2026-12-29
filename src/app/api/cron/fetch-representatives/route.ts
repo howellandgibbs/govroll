@@ -6,22 +6,21 @@ import { reportError } from "@/lib/error-reporting";
 /**
  * GET /api/cron/fetch-representatives
  *
- * Refreshes the Representative roster from the unitedstates/congress-legislators
- * dataset (see congress-legislators.ts). Slow-cadence —
- * the member list changes rarely (swearing-in, deaths, resignations,
- * special elections). Weekly is plenty.
+ * Makes the Representative table match the unitedstates/congress-legislators
+ * roster (see congress-legislators.ts): new members, changed details, and who
+ * has left.
  *
- * Idempotent (upserts by bioguideId). Invoked by GitHub Actions.
- * Protected by CRON_SECRET.
+ * Runs hourly (cron-schedule.ts). The list changes rarely, but when it does the
+ * site is wrong until the next run, and after Jan 3 of an odd year it is wrong
+ * about more than a hundred people.
+ *
+ * Idempotent, and writes only the rows that changed. Protected by CRON_SECRET.
  */
 
-// The roster is ~540 members and the sweep is one DB write per member. At the
-// old 60s cap that landed right on the edge — a normal-latency run took ~60s
-// (one find + one write per member) and tipped into a 504 whenever the pooler
-// was slow. fetchRepresentativesFunction now prefetches existing ids so each
-// member costs a single write, but we keep generous headroom here too: this is
-// a weekly, idempotent, I/O-bound job, so the extra ceiling is nearly free
-// under Active-CPU billing and removes the 504 class entirely.
+// An ordinary run downloads one file, reads the table and writes a row or two.
+// The first run after a new Congress convenes writes some 600 rows, one at a
+// time (everybody in the House starts a new term), and downloads the 13.5 MB
+// file of former members too.
 export const maxDuration = 120;
 
 export async function GET(request: Request) {
@@ -37,10 +36,10 @@ export async function GET(request: Request) {
 
   const start = Date.now();
   try {
-    await fetchRepresentativesFunction();
+    const result = await fetchRepresentativesFunction();
     const ms = Date.now() - start;
     console.log(`[fetch-representatives cron] completed in ${ms}ms`);
-    return NextResponse.json({ ok: true, ms });
+    return NextResponse.json({ ok: true, ms, ...result });
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
     console.error(`[fetch-representatives cron] failed:`, msg);

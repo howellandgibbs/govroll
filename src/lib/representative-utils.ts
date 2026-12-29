@@ -1,5 +1,14 @@
 // Shared utilities for representative display
 
+import {
+  isFormerMember,
+  isSittingMember,
+  seatOf,
+  type Seat,
+} from "./member-status";
+import { formatOrdinal } from "./parse-bill-citation";
+import { isState, placeName } from "./states";
+
 /**
  * Roll Call encodes party by letter ONLY — D · R · I in identical
  * circular frames (`.party-node` in globals.css). Party never gets a
@@ -17,62 +26,83 @@ export function partyLetter(party: string): string {
   return "?";
 }
 
-export function chamberLabel(chamber: string) {
-  if (chamber === "senator") return "U.S. Senator";
-  if (chamber === "representative") return "U.S. Representative";
-  return chamber;
+/**
+ * "U.S. Senator", "U.S. Representative", or what the House calls the members it
+ * seats from places that aren't states. "Former" goes in front once they leave.
+ */
+export function chamberLabel(chamber: string, state: string): string {
+  const seat = seatOf(chamber);
+  if (!seat) return chamber;
+  let label = "U.S. Senator";
+  if (seat === "representative") {
+    if (isState(state)) label = "U.S. Representative";
+    else label = state === "PR" ? "Resident Commissioner" : "Delegate";
+  }
+  return isFormerMember(chamber) ? `Former ${label}` : label;
 }
 
-export function nextElection(
-  termEnd: Date | string | null | undefined,
-  chamber: string,
-): string {
-  const electionDate = getElectionDay(nextElectionYear(termEnd, chamber));
-  return timeUntil(new Date(), electionDate);
+/** "SC" for a senator, "GA-13" for a House member. */
+export function seatCode(state: string, district: string | null): string {
+  return district ? `${state}-${district}` : state;
+}
+
+/** "U.S. Senator, SC" for a sitting member, "Former U.S. Senator for South
+ *  Carolina" for somebody who has left. */
+export function seatLabel({
+  chamber,
+  state,
+  district,
+}: {
+  chamber: string;
+  state: string;
+  district: string | null;
+}): string {
+  const title = chamberLabel(chamber, state);
+  if (!isFormerMember(chamber)) {
+    return [title, seatCode(state, district)].filter(Boolean).join(", ");
+  }
+  // An at-large seat is stored as "At Large" or null, neither of them a number.
+  const number = Number(district);
+  const place = placeName(state);
+  return `${title} for ${number ? `the ${formatOrdinal(number)} district of ${place}` : place}`;
 }
 
 /**
- * Year of a sitting member's next election.
+ * What to say about a member's time in office: when their seat is next on the
+ * ballot, when their term ends, or when they left. Null when the date we hold
+ * doesn't settle it.
  *
- * `termEnd` is the end of the member's CURRENT term — Jan 3 of an odd year.
- * The election that decides the seat is held the prior November, so the next
- * election falls in `year(termEnd) - 1`. This is exactly why a state's two
- * senators differ: they sit in different election classes, so their terms end
- * two years apart (NY — Schumer's term ends 2029, Gillibrand's 2031 → elections
- * in 2028 and 2030). The old code added a flat +4 to every senator, which
- * showed both as "in about 4 years".
+ * A regular term ends on Jan 3 of an odd year, and the election that fills the
+ * seat is the November before. That's why a state's two senators differ: their
+ * terms end in different years. Some appointments run until an election day in
+ * November instead, and that election fills the seat. Splitting on mid-year
+ * tells the two apart.
  *
- * Falls back to the next even year when `termEnd` is missing (e.g. a member
- * ingested before the term-end backfill ran): House seats are always up then,
- * and a senator's class is unknowable without the term.
+ * Between that election and the end of the term we don't know who was
+ * re-elected and who is leaving, so we give the date the term ends, which is
+ * right for both. Once it's past, the roster hasn't caught up and we say
+ * nothing.
  */
-export function nextElectionYear(
-  termEnd: Date | string | null | undefined,
-  chamber: string,
-): number {
-  const cycle = chamber === "representative" ? 2 : 6;
-  const parsed = parseDate(termEnd);
-  const now = new Date();
-
-  let year: number;
-  if (parsed) {
-    const endYear = parsed.getFullYear();
-    // Regular terms end in early January, so the deciding election was the
-    // prior November (endYear - 1). Some appointments instead run until an
-    // election day in November — that same election fills the seat, so the year
-    // is endYear. Split on mid-year to tell them apart; it's timezone-robust
-    // since a January or November date never crosses the H1/H2 boundary.
-    year = parsed.getMonth() >= 6 ? endYear : endYear - 1;
-  } else {
-    const y = now.getFullYear();
-    year = y % 2 === 0 ? y : y + 1;
+export function termLine(
+  { chamber, termEnd }: { chamber: string; termEnd?: Date | string | null },
+  now: Date = new Date(),
+): string | null {
+  const end = parseDate(termEnd);
+  if (!end) return null;
+  if (isFormerMember(chamber)) {
+    return end <= now ? `Served until ${formatDay(end)}` : null;
   }
-
-  // Never return a past election: advance whole cycles past the post-election
-  // lame-duck window (Nov–Jan, before term data refreshes) or any stale data.
-  while (getElectionDay(year) < now) year += cycle;
-  return year;
+  if (!isSittingMember(chamber) || now.getTime() >= end.getTime() + DAY_MS) {
+    return null;
+  }
+  const endYear = end.getUTCFullYear();
+  const electionYear = end.getUTCMonth() >= 6 ? endYear : endYear - 1;
+  return isElectionOver(electionYear, now)
+    ? `Current term ends ${formatDay(end)}`
+    : `Next election in November ${electionYear}`;
 }
+
+const DAY_MS = 86_400_000;
 
 function parseDate(value: Date | string | null | undefined): Date | null {
   if (!value) return null;
@@ -80,34 +110,55 @@ function parseDate(value: Date | string | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-function getElectionDay(year: number): Date {
-  // First Monday in November
-  const nov1 = new Date(year, 10, 1);
-  const dayOfWeek = nov1.getDay();
-  const firstMonday =
-    dayOfWeek <= 1 ? 1 + (1 - dayOfWeek) : 1 + (8 - dayOfWeek);
-  // First Tuesday after first Monday
-  return new Date(year, 10, firstMonday + 1);
+/** Term dates are stored as midnight UTC, so the viewer's own timezone would
+ *  move them back a day. */
+function formatDay(date: Date): string {
+  return new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(date);
 }
 
-/** Returns a self-contained phrase like "in about 5 years" or "tomorrow". */
-function timeUntil(from: Date, to: Date): string {
-  const diffMs = to.getTime() - from.getTime();
+/** Whether a year's general election, held on the Tuesday after the first
+ *  Monday in November, is behind us. */
+function isElectionOver(year: number, now: Date): boolean {
+  const nov1 = new Date(Date.UTC(year, 10, 1)).getUTCDay();
+  const firstMonday = 1 + ((8 - nov1) % 7);
+  return now.getTime() >= Date.UTC(year, 10, firstMonday + 2);
+}
 
-  if (diffMs < 0) return "passed";
+/** A seat in Congress, whether or not anybody holds it. */
+export interface SeatInCongress {
+  chamber: Seat;
+  state: string;
+  district: string | null;
+}
 
-  const days = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-  if (days === 0) return "today";
-  if (days === 1) return "tomorrow";
-  if (days < 14) return `in ${days} days`;
-  if (days < 30) return `in ${Math.ceil(days / 7)} weeks`;
-  if (days < 60) return "in about a month";
-
-  const months = Math.round(days / 30.44);
-  if (months < 12) return `in ${months} months`;
-  if (months < 18) return "in about a year";
-
-  const years = Math.round(days / 365.25);
-  return `in about ${years} years`;
+/**
+ * The seats that speak for a place and that nobody in `members` holds. A state
+ * has two senators, and every place has one member of the House.
+ */
+export function vacantSeats(
+  state: string | null | undefined,
+  district: string | null | undefined,
+  members: { chamber: string }[],
+): SeatInCongress[] {
+  if (!state) return [];
+  const holders = (seat: Seat) =>
+    members.filter((m) => m.chamber === seat).length;
+  const senators = isState(state) ? 2 : 0;
+  const vacant: SeatInCongress[] = [];
+  for (let n = holders("senator"); n < senators; n++) {
+    vacant.push({ chamber: "senator", state, district: null });
+  }
+  if (holders("representative") === 0) {
+    vacant.push({
+      chamber: "representative",
+      state,
+      district: district ?? null,
+    });
+  }
+  return vacant;
 }

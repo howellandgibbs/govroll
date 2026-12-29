@@ -1,4 +1,5 @@
 import "server-only";
+import { isSittingMember, SITTING_CHAMBERS } from "@/lib/member-status";
 import { prisma } from "@/lib/prisma";
 import { expandQueryVariants } from "@/lib/representative-name-aliases";
 import type { RepresentativeInfo } from "@/types";
@@ -27,6 +28,8 @@ export interface RepSearchResult extends RepresentativeInfo {
  * still findable. Each variant is a cheap ILIKE on 540 rows; a couple
  * of extra round trips is the right tradeoff vs. maintaining an alias
  * column on the data model.
+ *
+ * People who have left are found too, after everybody in office.
  */
 export async function searchRepresentatives(
   query: string,
@@ -53,6 +56,8 @@ export async function searchRepresentatives(
   }
   return Array.from(byId.values())
     .sort((a, b) => {
+      const aSits = isSittingMember(a.chamber);
+      if (aSits !== isSittingMember(b.chamber)) return aSits ? -1 : 1;
       if (a.matchTier !== b.matchTier) return a.matchTier - b.matchTier;
       if (a.lastName !== b.lastName)
         return a.lastName.localeCompare(b.lastName);
@@ -95,7 +100,11 @@ async function runVariantQuery(
       OR "firstName" ILIKE ${term + "%"}
       OR ("firstName" || ' ' || "lastName") ILIKE ${"%" + term + "%"}
       OR "bioguideId" ILIKE ${term + "%"}
-    ORDER BY "matchTier" ASC, "lastName" ASC, "firstName" ASC
+    ORDER BY
+      chamber = ANY(${SITTING_CHAMBERS}::text[]) DESC,
+      "matchTier" ASC,
+      "lastName" ASC,
+      "firstName" ASC
     LIMIT ${limit}
   `;
 

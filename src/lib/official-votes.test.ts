@@ -13,6 +13,7 @@ import {
   parseSenateRollCall,
   parseSenateVoteMenu,
   senateVoteCategory,
+  sessionYears,
   voteCategory,
 } from "./official-votes";
 
@@ -95,10 +96,24 @@ describe("houseLegisNumToBillId", () => {
 });
 
 describe("congressForYear", () => {
-  it("maps calendar years to congress + session", () => {
+  it("maps the year a session began in to congress + session", () => {
     expect(congressForYear(2025)).toEqual({ congress: 119, session: 1 });
     expect(congressForYear(2026)).toEqual({ congress: 119, session: 2 });
     expect(congressForYear(2027)).toEqual({ congress: 120, session: 1 });
+  });
+});
+
+describe("sessionYears", () => {
+  it.each([
+    ["2026-12-31", [2026]],
+    // The fiscal cliff vote is the Clerk's roll 659 of 2012.
+    ["2013-01-01", [2012]],
+    ["2027-01-02", [2026]],
+    // One session ends at noon and the next begins.
+    ["2027-01-03", [2026, 2027]],
+    ["2027-01-04", [2027]],
+  ])("a vote on %s belongs to %j", (day, years) => {
+    expect(sessionYears(day)).toEqual(years);
   });
 });
 
@@ -121,7 +136,6 @@ describe("parseHouseRollCall", () => {
     expect(rc).toMatchObject({
       chamber: "house",
       congress: 119,
-      year: 2026,
       rollCallNumber: 314,
       category: "passage_suspension",
       billId: "senate_bill-2403-119",
@@ -154,20 +168,28 @@ describe("parseHouseRollCall", () => {
     ).toBeNull();
   });
 
-  it("categorizes impeachment by the vote description", async () => {
-    const rc = await parseHouseRollCall(
-      roll
-        .replace(
-          "<vote-desc></vote-desc>",
-          "<vote-desc>Impeaching Someone</vote-desc>",
-        )
-        .replace(
-          "On Motion to Suspend the Rules and Pass",
-          "On Agreeing to the Resolution",
-        ),
-    );
-    expect(rc!.category).toBe("impeachment");
-  });
+  // Real votes on impeachment resolutions, whose descriptions all begin
+  // "Impeaching": 2025 roll 322, 2026 roll 317, 2024 rolls 42 and 43.
+  it.each([
+    ["On Motion to Table", "procedural"],
+    ["On Motion to Refer", "procedural"],
+    ["On Motion to Reconsider", "procedural"],
+    ["On Agreeing to the Resolution, as Amended", "passage"],
+  ])(
+    "categorizes an impeachment vote by its question: %j → %s",
+    async (question, category) => {
+      const rc = await parseHouseRollCall(
+        roll
+          .replace("S 2403", "H RES 863")
+          .replace(
+            "<vote-desc></vote-desc>",
+            "<vote-desc>Impeaching Alejandro Nicholas Mayorkas, Secretary of Homeland Security, for high crimes and misdemeanors</vote-desc>",
+          )
+          .replace("On Motion to Suspend the Rules and Pass", question),
+      );
+      expect(rc!.category).toBe(category);
+    },
+  );
 });
 
 describe("parseSenateRollCall", () => {
@@ -239,16 +261,77 @@ describe("parseSenateRollCall", () => {
 });
 
 describe("parseSenateVoteMenu", () => {
+  const menu = (year: number, votes: [number: string, date: string][]) =>
+    `<vote_summary><congress_year>${year}</congress_year><votes>${votes
+      .map(
+        ([number, date]) =>
+          `<vote><vote_number>${number}</vote_number><vote_date>${date}</vote_date></vote>`,
+      )
+      .join("")}</votes></vote_summary>`;
+
   it("dates each vote using the menu's session year", async () => {
-    const menu = await parseSenateVoteMenu(`<vote_summary>
-      <congress_year>2026</congress_year>
-      <votes>
-        <vote><vote_number>00256</vote_number><vote_date>30-Sep</vote_date></vote>
-        <vote><vote_number>00001</vote_number><vote_date>05-Jan</vote_date></vote>
-      </votes></vote_summary>`);
-    expect(menu).toEqual([
+    expect(
+      await parseSenateVoteMenu(
+        menu(2026, [
+          ["00256", "30-Sep"],
+          ["00001", "05-Jan"],
+        ]),
+        2026,
+      ),
+    ).toEqual([
       { voteNumber: 256, date: "2026-09-30" },
       { voteNumber: 1, date: "2026-01-05" },
     ]);
+  });
+
+  it("dates a session's January votes at its end in the next year", async () => {
+    // From the live menu of the 116th Congress's 2nd session. Vote 291 ended
+    // debate on the veto of H.R. 6395, and 292 overrode it.
+    expect(
+      await parseSenateVoteMenu(
+        menu(2020, [
+          ["00292", "01-Jan"],
+          ["00291", "01-Jan"],
+          ["00290", "30-Dec"],
+          ["00002", "07-Jan"],
+          ["00001", "06-Jan"],
+        ]),
+        2020,
+      ),
+    ).toEqual([
+      { voteNumber: 292, date: "2021-01-01" },
+      { voteNumber: 291, date: "2021-01-01" },
+      { voteNumber: 290, date: "2020-12-30" },
+      { voteNumber: 2, date: "2020-01-07" },
+      { voteNumber: 1, date: "2020-01-06" },
+    ]);
+  });
+
+  it("dates votes on a session's opening day in its own year", async () => {
+    const opening: [string, string][] = [
+      ["00002", "03-Jan"],
+      ["00001", "03-Jan"],
+    ];
+    const dates = async (votes: [string, string][]) =>
+      (await parseSenateVoteMenu(menu(2027, votes), 2027)).map((v) => v.date);
+    expect(await dates(opening)).toEqual(["2027-01-03", "2027-01-03"]);
+    expect(await dates([["00003", "06-Jan"], ...opening])).toEqual([
+      "2027-01-06",
+      "2027-01-03",
+      "2027-01-03",
+    ]);
+  });
+
+  it("finds no votes in another session's menu", async () => {
+    // On 2026-12-28 senate.gov answered vote_menu_120_1.xml with this one.
+    expect(
+      await parseSenateVoteMenu(menu(2026, [["00340", "20-Dec"]]), 2027),
+    ).toEqual([]);
+  });
+
+  it("refuses a menu it doesn't recognize", async () => {
+    await expect(
+      parseSenateVoteMenu("<votes><vote/></votes>", 2026),
+    ).rejects.toThrow(/Unrecognized Senate vote menu/);
   });
 });

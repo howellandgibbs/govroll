@@ -1,23 +1,18 @@
 import { describe, it, expect } from "vitest";
+import { RECESSES } from "@/lib/congress-session/seed-calendar";
 import {
   buildWindow,
-  isInSession,
   computeBars,
   monthRangeLabel,
   type DayCell,
 } from "./calendar-grid";
-import type { RecessWindow } from "@/app/api/congress/calendar/route";
 
-// 2026-06-02 is a Tuesday; the seeded House Memorial Day recess runs
+// 2026-06-02 is a Tuesday; the House Memorial Day recess runs
 // 2026-05-22 … 2026-06-01 (inclusive), Senate 2026-05-25 … 2026-05-29.
 const TODAY = "2026-06-02";
 
-const HOUSE_RECESS: RecessWindow[] = [
-  { startDate: "2026-05-22", endDate: "2026-06-01", label: "Memorial Day DWP" },
-];
-const SENATE_RECESS: RecessWindow[] = [
-  { startDate: "2026-05-25", endDate: "2026-05-29", label: "Memorial Day SWP" },
-];
+const HOUSE = RECESSES.filter((r) => r.chamber === "house");
+const SENATE = RECESSES.filter((r) => r.chamber === "senate");
 
 function cell(iso: string): DayCell {
   // Reference TODAY (not `iso`) so isPast/isToday reflect the real "now"; a
@@ -67,31 +62,13 @@ describe("buildWindow", () => {
   });
 });
 
-describe("isInSession", () => {
-  it("is false on weekends regardless of recess data", () => {
-    expect(isInSession(cell("2026-05-23"), [])).toBe(false); // Saturday
-    expect(isInSession(cell("2026-05-24"), [])).toBe(false); // Sunday
-  });
-
-  it("is false inside a recess window (inclusive of both ends)", () => {
-    expect(isInSession(cell("2026-05-22"), HOUSE_RECESS)).toBe(false); // start
-    expect(isInSession(cell("2026-06-01"), HOUSE_RECESS)).toBe(false); // end
-    expect(isInSession(cell("2026-05-27"), HOUSE_RECESS)).toBe(false); // middle
-  });
-
-  it("is true on a weekday outside every recess window", () => {
-    expect(isInSession(cell("2026-06-02"), HOUSE_RECESS)).toBe(true);
-    expect(isInSession(cell("2026-05-21"), HOUSE_RECESS)).toBe(true); // Thu before recess
-  });
-});
-
 describe("computeBars", () => {
   const rows = buildWindow(TODAY, 0, 5);
 
   it("caps each consecutive in-session run and merges the interior", () => {
     // Row 2 = May 31 – Jun 6. House recess ends Jun 1, so the run is
     // Tue Jun 2 → Fri Jun 5 (weekend Sat Jun 6 excluded).
-    const bars = computeBars(rows[2], HOUSE_RECESS);
+    const bars = computeBars(rows[2], HOUSE);
     const flags = bars.map((b) => b.inSession);
     expect(flags).toEqual([false, false, true, true, true, true, false]);
     expect(bars[2].isRunStart).toBe(true); // Tue
@@ -102,8 +79,35 @@ describe("computeBars", () => {
 
   it("produces an empty row when the whole week is in recess", () => {
     // Row 1 = May 24 – 30: Senate is in its Memorial Day recess all week.
-    const bars = computeBars(rows[1], SENATE_RECESS);
+    const bars = computeBars(rows[1], SENATE);
     expect(bars.every((b) => !b.inSession)).toBe(true);
+  });
+
+  it("draws the Sunday the new Congress opens", () => {
+    // Jan 3 – 9, 2027. The House has no votes that Friday; the Senate's
+    // schedule doesn't list the day as off.
+    const [week] = buildWindow("2027-01-03", 0, 1);
+    const drawn = (recesses: typeof HOUSE) =>
+      week.days
+        .filter((_, i) => computeBars(week, recesses)[i].inSession)
+        .map((c) => c.day);
+    expect(drawn(HOUSE)).toEqual([3, 4, 5, 6, 7]);
+    expect(drawn(SENATE)).toEqual([3, 4, 5, 6, 7, 8]);
+  });
+
+  it("draws nothing past the end of the published calendar", () => {
+    // What a cached copy of the calendar without 2027 gives in January.
+    const [week] = buildWindow("2027-01-12", 0, 1);
+    const old = HOUSE.filter((r) => r.startDate < "2026-12-01");
+    expect(computeBars(week, old).map((b) => b.inSession)).toEqual([
+      false, // Sunday
+      null,
+      null,
+      null,
+      null,
+      null,
+      false, // Saturday
+    ]);
   });
 });
 

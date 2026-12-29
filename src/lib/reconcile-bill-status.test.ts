@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { reconcileStatus } from "./reconcile-bill-status";
+import { readBillHistory } from "./bill-events";
+import { checkStoredStatus, reconcileStatus } from "./reconcile-bill-status";
 import type { CongressAction } from "./congress-api";
 
 // Compact builder for congress.gov action rows. Dates only need to be
@@ -20,6 +21,9 @@ function action(
   };
 }
 
+const check = (stored: string, billType: string, actions: CongressAction[]) =>
+  reconcileStatus(stored, billType, readBillHistory(billType, actions));
+
 const INTRODUCED = action("Introduced in House", {
   type: "IntroReferral",
   chamber: null,
@@ -39,9 +43,7 @@ describe("reconcileStatus — enacted", () => {
       }),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBe(
-      "enacted_signed",
-    );
+    expect(check("introduced", "house_bill", actions)).toBe("enacted_signed");
   });
 
   it("passed_bill that was signed → enacted_signed (no separate law row)", () => {
@@ -52,9 +54,7 @@ describe("reconcileStatus — enacted", () => {
         date: "2026-03-01",
       }),
     ];
-    expect(reconcileStatus("passed_bill", "senate_bill", actions)).toBe(
-      "enacted_signed",
-    );
+    expect(check("passed_bill", "senate_bill", actions)).toBe("enacted_signed");
   });
 
   it("private law → enacted_signed", () => {
@@ -65,16 +65,14 @@ describe("reconcileStatus — enacted", () => {
       }),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBe(
-      "enacted_signed",
-    );
+    expect(check("introduced", "house_bill", actions)).toBe("enacted_signed");
   });
 
   it("already enacted_signed → null (authoritative, never walked back)", () => {
     const actions = [
       action("Became Public Law No: 119-91.", { type: "President" }),
     ];
-    expect(reconcileStatus("enacted_signed", "house_bill", actions)).toBeNull();
+    expect(check("enacted_signed", "house_bill", actions)).toBeNull();
   });
 });
 
@@ -94,7 +92,7 @@ describe("reconcileStatus — failed in origin chamber", () => {
       ),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBe(
+    expect(check("introduced", "house_bill", actions)).toBe(
       "fail_originating_house",
     );
   });
@@ -115,7 +113,7 @@ describe("reconcileStatus — failed in origin chamber", () => {
         },
       ),
     ];
-    expect(reconcileStatus("pass_over_house", "house_bill", actions)).toBe(
+    expect(check("pass_over_house", "house_bill", actions)).toBe(
       "fail_originating_house",
     );
   });
@@ -127,9 +125,9 @@ describe("reconcileStatus — failed in origin chamber", () => {
         { chamber: "Senate", date: "2025-12-18" },
       ),
     ];
-    expect(
-      reconcileStatus("introduced", "senate_joint_resolution", actions),
-    ).toBe("fail_originating_senate");
+    expect(check("introduced", "senate_joint_resolution", actions)).toBe(
+      "fail_originating_senate",
+    );
   });
 
   it("a failed recommit motion does NOT count as a bill failure", () => {
@@ -140,7 +138,7 @@ describe("reconcileStatus — failed in origin chamber", () => {
       ),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBeNull();
+    expect(check("introduced", "house_bill", actions)).toBeNull();
   });
 
   it("failed an early vote but later passed → treated as passed, not failed", () => {
@@ -158,14 +156,12 @@ describe("reconcileStatus — failed in origin chamber", () => {
       ),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBe(
-      "pass_over_house",
-    );
+    expect(check("introduced", "house_bill", actions)).toBe("pass_over_house");
   });
 
   it("a failed suspension vote is provisional, NOT a hard origin failure", () => {
     // The real house_joint_resolution-139 case — fell short of 2/3 under
-    // suspension, but can still return under a rule (prov_kill_suspensionfailed).
+    // suspension, but can still return under a rule.
     const actions = [
       action(
         "Failed of passage/not agreed to in House On motion to suspend the rules and pass the resolution Failed by the Yeas and Nays: (2/3 required): 211 - 207 (Roll no. 95).",
@@ -173,9 +169,9 @@ describe("reconcileStatus — failed in origin chamber", () => {
       ),
       INTRODUCED,
     ];
-    expect(
-      reconcileStatus("introduced", "house_joint_resolution", actions),
-    ).toBeNull();
+    expect(check("introduced", "house_joint_resolution", actions)).toBe(
+      "prov_kill_suspensionfailed",
+    );
   });
 
   it("a 'Rule … passed House' cross-reference does not mask a real floor defeat", () => {
@@ -199,7 +195,7 @@ describe("reconcileStatus — failed in origin chamber", () => {
       }),
       INTRODUCED,
     ];
-    expect(reconcileStatus("pass_over_house", "house_bill", actions)).toBe(
+    expect(check("pass_over_house", "house_bill", actions)).toBe(
       "fail_originating_house",
     );
   });
@@ -214,19 +210,13 @@ describe("reconcileStatus — vetoed", () => {
         date: "2026-03-01",
       }),
     ];
-    expect(reconcileStatus("passed_bill", "senate_bill", actions)).toBe(
-      "prov_kill_veto",
-    );
+    expect(check("passed_bill", "senate_bill", actions)).toBe("prov_kill_veto");
   });
 
   it("leaves a more-specific veto outcome (failed override) untouched", () => {
     const actions = [action("Veto message received.", { type: "President" })];
     expect(
-      reconcileStatus(
-        "vetoed_override_fail_originating_house",
-        "house_bill",
-        actions,
-      ),
+      check("vetoed_override_fail_originating_house", "house_bill", actions),
     ).toBeNull();
   });
 });
@@ -239,7 +229,7 @@ describe("reconcileStatus — simple resolutions are terminal in origin", () => 
       }),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_resolution", actions)).toBe(
+    expect(check("introduced", "house_resolution", actions)).toBe(
       "passed_simpleres",
     );
   });
@@ -251,9 +241,9 @@ describe("reconcileStatus — simple resolutions are terminal in origin", () => 
         { chamber: "Senate" },
       ),
     ];
-    expect(
-      reconcileStatus("pass_over_senate", "senate_resolution", actions),
-    ).toBe("passed_simpleres");
+    expect(check("pass_over_senate", "senate_resolution", actions)).toBe(
+      "passed_simpleres",
+    );
   });
 
   it("self-executing adoption ('considered passed House') → passed_simpleres", () => {
@@ -266,9 +256,9 @@ describe("reconcileStatus — simple resolutions are terminal in origin", () => 
       ),
       INTRODUCED,
     ];
-    expect(
-      reconcileStatus("pass_over_house", "house_resolution", actions),
-    ).toBe("passed_simpleres");
+    expect(check("pass_over_house", "house_resolution", actions)).toBe(
+      "passed_simpleres",
+    );
   });
 
   it("already passed_simpleres → null", () => {
@@ -277,9 +267,7 @@ describe("reconcileStatus — simple resolutions are terminal in origin", () => 
         chamber: null,
       }),
     ];
-    expect(
-      reconcileStatus("passed_simpleres", "senate_resolution", actions),
-    ).toBeNull();
+    expect(check("passed_simpleres", "senate_resolution", actions)).toBeNull();
   });
 });
 
@@ -296,9 +284,9 @@ describe("reconcileStatus — concurrent resolutions", () => {
       }),
       INTRODUCED,
     ];
-    expect(
-      reconcileStatus("introduced", "house_concurrent_resolution", actions),
-    ).toBe("passed_concurrentres");
+    expect(check("introduced", "house_concurrent_resolution", actions)).toBe(
+      "passed_concurrentres",
+    );
   });
 
   it("passed only the origin chamber → pass_over_house", () => {
@@ -308,9 +296,9 @@ describe("reconcileStatus — concurrent resolutions", () => {
       }),
       INTRODUCED,
     ];
-    expect(
-      reconcileStatus("introduced", "house_concurrent_resolution", actions),
-    ).toBe("pass_over_house");
+    expect(check("introduced", "house_concurrent_resolution", actions)).toBe(
+      "pass_over_house",
+    );
   });
 
   it("pass_over_house concurrent res that cleared the Senate → passed_concurrentres", () => {
@@ -323,11 +311,7 @@ describe("reconcileStatus — concurrent resolutions", () => {
       }),
     ];
     expect(
-      reconcileStatus(
-        "pass_over_house",
-        "house_concurrent_resolution",
-        actions,
-      ),
+      check("pass_over_house", "house_concurrent_resolution", actions),
     ).toBe("passed_concurrentres");
   });
 });
@@ -345,7 +329,7 @@ describe("reconcileStatus — procedural noise is NOT passage", () => {
   for (const text of noise) {
     it(`"${text.slice(0, 40)}…" → null`, () => {
       const actions = [action(text, { chamber: "House" }), INTRODUCED];
-      expect(reconcileStatus("introduced", "house_bill", actions)).toBeNull();
+      expect(check("introduced", "house_bill", actions)).toBeNull();
     });
   }
 });
@@ -363,9 +347,7 @@ describe("reconcileStatus — real bicameral passage", () => {
       }),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBe(
-      "passed_bill",
-    );
+    expect(check("introduced", "house_bill", actions)).toBe("passed_bill");
   });
 
   it("introduced bill that passed only its origin → pass_over_house", () => {
@@ -376,9 +358,7 @@ describe("reconcileStatus — real bicameral passage", () => {
       ),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBe(
-      "pass_over_house",
-    );
+    expect(check("introduced", "house_bill", actions)).toBe("pass_over_house");
   });
 
   it("pass_over_senate bill that cleared the House → passed_bill", () => {
@@ -386,7 +366,7 @@ describe("reconcileStatus — real bicameral passage", () => {
       action("Passed/agreed to in House: Passed House.", { chamber: null }),
       action("Passed/agreed to in Senate: Passed Senate.", { chamber: null }),
     ];
-    expect(reconcileStatus("pass_over_senate", "senate_bill", actions)).toBe(
+    expect(check("pass_over_senate", "senate_bill", actions)).toBe(
       "passed_bill",
     );
   });
@@ -399,6 +379,175 @@ describe("reconcileStatus — real bicameral passage", () => {
       }),
       INTRODUCED,
     ];
-    expect(reconcileStatus("introduced", "house_bill", actions)).toBeNull();
+    expect(check("introduced", "house_bill", actions)).toBeNull();
+  });
+});
+
+// The rows of real bills, as Congress.gov lists them.
+describe("reconcileStatus — taking back a status that was never true", () => {
+  it("H.R. 7380: a request to add sponsors is not passage", () => {
+    const actions = [
+      action(
+        "ASSUMING FIRST SPONSORSHIP - Ms. Tenney asked unanimous consent that she may hereafter be considered as the first sponsor of H.R. 7380, a bill originally introduced by Representative Swalwell of California, for the purpose of adding cosponsors and requesting reprintings pursuant to clause 7 of rule XII. Agreed to without objection.",
+        { chamber: "House", date: "2026-03-01" },
+      ),
+      INTRODUCED,
+    ];
+    expect(check("pass_over_house", "house_bill", actions)).toBe("introduced");
+  });
+
+  it("H.Res. 1100: referring a resolution to a committee is not adopting it", () => {
+    const actions = [
+      action(
+        "On motion to refer Agreed to by the Yeas and Nays: 357 - 65, 1 Present (Roll no. 83).",
+        { chamber: "House", date: "2026-03-04" },
+      ),
+      INTRODUCED,
+    ];
+    expect(check("passed_simpleres", "house_resolution", actions)).toBe(
+      "introduced",
+    );
+  });
+
+  it("H.R. 9600: a bill the Senate changed goes back to the House, not to the President", () => {
+    const actions = [
+      action(
+        "Passed Senate: Passed Senate with an amendment by Unanimous Consent.",
+        { date: "2026-12-20" },
+      ),
+      action(
+        "Passed/agreed to in House: On motion to suspend the rules and pass the bill Agreed to by the Yeas and Nays: (2/3 required): 365 - 36 (Roll no. 325). (text: CR H6242)",
+        { date: "2026-11-17" },
+      ),
+      INTRODUCED,
+    ];
+    expect(check("passed_bill", "house_bill", actions)).toBe(
+      "pass_back_senate",
+    );
+  });
+
+  it("keeps the stored status while the log is older than the bill's latest action", () => {
+    const history = readBillHistory("house_bill", [INTRODUCED]);
+    expect(
+      reconcileStatus("pass_over_house", "house_bill", history, {
+        upToDate: false,
+      }),
+    ).toBeNull();
+    expect(reconcileStatus("pass_over_house", "house_bill", history)).toBe(
+      "introduced",
+    );
+  });
+
+  it("keeps the stored status when the log was cut short and shows nothing", () => {
+    const actions = [
+      action("Star Print ordered on the bill.", { chamber: "Senate" }),
+    ];
+    expect(check("pass_over_senate", "senate_bill", actions)).toBeNull();
+  });
+
+  it("keeps a recorded defeat the log doesn't describe", () => {
+    expect(
+      check("fail_second_senate", "house_bill", [
+        action("Passed/agreed to in House: Passed House.", {
+          date: "2025-02-01",
+        }),
+        INTRODUCED,
+      ]),
+    ).toBeNull();
+  });
+});
+
+describe("reconcileStatus — how a bill became law", () => {
+  const passed = [
+    action("Passed/agreed to in Senate: Passed Senate.", {
+      date: "2026-06-02",
+    }),
+    action("Passed/agreed to in House: Passed House.", { date: "2026-05-02" }),
+    INTRODUCED,
+  ];
+
+  it("H.R. 6644: unsigned after ten days", () => {
+    const actions = [
+      action("Became Public Law No: 119-101.", {
+        type: "BecameLaw",
+        date: "2026-07-01",
+      }),
+      action("Sent to Archivist of the United States unsigned.", {
+        type: "President",
+        date: "2026-07-01",
+      }),
+      action("Presented to President.", { date: "2026-06-18" }),
+      ...passed,
+    ];
+    expect(check("enacted_signed", "house_bill", actions)).toBe(
+      "enacted_tendayrule",
+    );
+  });
+
+  it("H.R. 185: vetoed, then passed again by two-thirds of each chamber", () => {
+    const actions = [
+      action("Became Public Law No: 119-164.", {
+        type: "BecameLaw",
+        date: "2026-12-17",
+      }),
+      action(
+        "Passed Senate over veto: Passed Senate over veto by Yea-Nay Vote. 98 - 1. Record Vote Number: 316.",
+        { type: "Veto", date: "2026-12-17" },
+      ),
+      action(
+        "Passed House over veto Two-thirds of the Members present having voted in the affirmative the bill is passed, the objections of the President to the contrary notwithstanding. Passed by the Yeas and Nays: (2/3 required): 415 - 5 (Roll no. 379).",
+        { type: "Veto", date: "2026-12-17" },
+      ),
+      action("Vetoed by President.", { type: "President", date: "2026-12-16" }),
+      ...passed,
+    ];
+    expect(check("enacted_signed", "house_bill", actions)).toBe(
+      "enacted_veto_override",
+    );
+  });
+
+  it("stays a law when the log we hold stops before it was signed", () => {
+    expect(check("enacted_signed", "house_bill", passed)).toBeNull();
+  });
+});
+
+describe("checkStoredStatus", () => {
+  const row = (actionDate: string, text: string, actionType = "Floor") => ({
+    actionDate: new Date(actionDate),
+    text,
+    actionType,
+    chamber: null,
+  });
+  const stored = [
+    row("2025-01-07", "Introduced in House", "IntroReferral"),
+    row("2025-01-16", "Passed/agreed to in House: Passed House."),
+  ];
+
+  it("reads a bill's stored rows and dates the correction by the newest", () => {
+    const { corrected, lastRead } = checkStoredStatus(
+      {
+        billType: "house_bill",
+        currentStatus: "introduced",
+        latestActionDate: new Date("2025-12-09"),
+      },
+      stored,
+    );
+    expect(corrected).toBe("pass_over_house");
+    expect(lastRead).toEqual(new Date("2025-01-16"));
+  });
+
+  it("won't take a status back on the strength of rows it knows are out of date", () => {
+    const bill = {
+      billType: "house_bill",
+      currentStatus: "passed_bill",
+      latestActionDate: new Date("2025-12-09"),
+    };
+    expect(checkStoredStatus(bill, stored).corrected).toBeNull();
+    expect(
+      checkStoredStatus(
+        { ...bill, latestActionDate: new Date("2025-01-16") },
+        stored,
+      ).corrected,
+    ).toBe("pass_over_house");
   });
 });

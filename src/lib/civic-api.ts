@@ -1,3 +1,4 @@
+import { getCongressStartDate, getCurrentCongress } from "./momentum";
 import { prisma } from "./prisma";
 
 /**
@@ -15,12 +16,15 @@ import { prisma } from "./prisma";
 
 interface GeocodingResult {
   state: string; // USPS abbrev, e.g. "NY"
-  district: string | null; // house district number as string, or null for at-large/delegate
+  /** House district number, or null where one member speaks for the whole state
+   *  or territory. A provider that can't tell the district has no result. */
+  district: string | null;
 }
 
 /** Primary: Geocodio with `fields=cd` appended. */
 async function geocodeViaGeocodio(
   address: string,
+  congress: number,
 ): Promise<GeocodingResult | null> {
   const key = process.env.GEOCODIO_API_KEY;
   if (!key) return null;
@@ -41,6 +45,7 @@ async function geocodeViaGeocodio(
           congressional_districts?: Array<{
             district_number?: number;
             ocd_id?: string;
+            congress_number?: string; // "119th"
           }>;
         };
       }>;
@@ -57,10 +62,15 @@ async function geocodeViaGeocodio(
     if ((result?.accuracy ?? 0) < 0.8) return null;
 
     const cd = result?.fields?.congressional_districts?.[0];
+    if (cd?.district_number == null) return null;
+    // Geocodio moves to the next Congress's map by its own clock. Around Jan 3
+    // the Census fallback has the right one if this isn't it.
+    const mapCongress = parseInt(cd.congress_number ?? "", 10);
+    if (mapCongress && mapCongress !== congress) return null;
+
     // At-large voting seats use district_number 0; non-voting delegate seats
-    // (DC, PR, territories) use 98. In both cases our DB stores district=null.
+    // (DC, PR, territories) use 98.
     const isAtLarge =
-      !cd ||
       cd.district_number === 0 ||
       cd.district_number === 98 ||
       (cd.ocd_id?.includes("cd:at-large") ?? false);
@@ -75,26 +85,68 @@ async function geocodeViaGeocodio(
   }
 }
 
+interface CensusDistrict {
+  /** The state's FIPS code, then the district: "4837" is TX-37. The district is
+   *  "00" in a state with one seat, "98" for a delegate and "ZZ" for water. */
+  GEOID: string;
+  /** The Congress whose districts the map shows, e.g. "119". */
+  CDSESSN: string;
+}
+
+/**
+ * Ask the Census geocoder which congressional district something is in.
+ *
+ * Its "Current" map takes on the next Congress's districts months before that
+ * Congress convenes: by December 2026 it had the Texas Capitol in TX-10, its
+ * district from Jan 3, rather than TX-37. Each answer says which Congress it's
+ * for, so when that isn't `congress` we ask again with the map from the year
+ * that one began.
+ */
+async function districtFromCensus(
+  search: string,
+  congress: number,
+): Promise<GeocodingResult | null> {
+  const firstYear = getCongressStartDate(congress).getUTCFullYear();
+
+  for (const vintage of ["Current_Current", `ACS${firstYear}_Current`]) {
+    const res = await fetch(
+      `https://geocoding.geo.census.gov/geocoder/geographies/${search}&benchmark=Public_AR_Current&vintage=${vintage}&layers=54&format=json`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${vintage}`);
+
+    // A search by address nests its answer in the best match. A search by
+    // coordinates doesn't.
+    const { result } = await res.json();
+    const layers: Record<string, CensusDistrict[]> =
+      result?.addressMatches?.[0]?.geographies ?? result?.geographies ?? {};
+    const layer = Object.keys(layers).find((name) =>
+      name.includes("Congressional"),
+    );
+    const found = layer ? layers[layer][0] : undefined;
+    if (!found) return null;
+    if (found.CDSESSN !== String(congress)) continue;
+
+    const state = FIPS_TO_STATE[found.GEOID.slice(0, 2)];
+    const number = Number(found.GEOID.slice(2));
+    if (!state || Number.isNaN(number)) return null;
+    const isAtLarge = number === 0 || number === 98;
+    return { state, district: isAtLarge ? null : String(number) };
+  }
+
+  throw new Error(`no district map for Congress ${congress}`);
+}
+
 /** Fallback 1: US Census Bureau onelineaddress geocoder. */
 async function geocodeViaCensus(
   address: string,
+  congress: number,
 ): Promise<GeocodingResult | null> {
   try {
-    const encoded = encodeURIComponent(address);
-    const url = `https://geocoding.geo.census.gov/geocoder/geographies/onelineaddress?address=${encoded}&benchmark=Public_AR_Current&vintage=Current_Current&layers=54&format=json`;
-
-    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-    if (!res.ok) return null;
-
-    const data = await res.json();
-    const match = data?.result?.addressMatches?.[0];
-    if (!match) return null;
-
-    const state = match.addressComponents?.state || "";
-    if (!state) return null;
-
-    const district = extractCdFromCensusGeographies(match.geographies);
-    return { state, district };
+    return await districtFromCensus(
+      `onelineaddress?address=${encodeURIComponent(address)}`,
+      congress,
+    );
   } catch (error) {
     console.error("Census geocoding failed:", error);
     return null;
@@ -108,6 +160,7 @@ async function geocodeViaCensus(
  */
 async function geocodeViaPhotonCensusReverse(
   address: string,
+  congress: number,
 ): Promise<GeocodingResult | null> {
   try {
     const params = new URLSearchParams({
@@ -136,72 +189,52 @@ async function geocodeViaPhotonCensusReverse(
     if (!coords) return null;
     const [lon, lat] = coords;
 
-    const censusRes = await fetch(
-      `https://geocoding.geo.census.gov/geocoder/geographies/coordinates?x=${lon}&y=${lat}&benchmark=Public_AR_Current&vintage=Current_Current&layers=54&format=json`,
-      { signal: AbortSignal.timeout(10_000) },
-    );
-    if (!censusRes.ok) return null;
-
-    const censusData = await censusRes.json();
-    const geographies = censusData?.result?.geographies;
-    if (!geographies) return null;
-
-    const fipsKey = Object.keys(geographies).find((k) =>
-      k.toLowerCase().includes("congressional"),
-    );
-    const fips = fipsKey ? geographies[fipsKey]?.[0]?.STATE : null;
-    const state = fips ? FIPS_TO_STATE[fips] : null;
-    if (!state) return null;
-
-    const district = extractCdFromCensusGeographies(geographies);
-    return { state, district };
+    return await districtFromCensus(`coordinates?x=${lon}&y=${lat}`, congress);
   } catch (error) {
     console.error("Photon → Census reverse failed:", error);
     return null;
   }
 }
 
-/** Pull the CD number out of a Census `geographies` object. */
-function extractCdFromCensusGeographies(
-  geographies:
-    | Record<string, Array<Record<string, unknown>>>
-    | null
-    | undefined,
-): string | null {
-  if (!geographies) return null;
-  const key = Object.keys(geographies).find((k) =>
-    k.toLowerCase().includes("congressional"),
-  );
-  if (!key) return null;
-  const entry = geographies[key]?.[0];
-  if (!entry) return null;
-  // `CD` on forward geocodes, `BASENAME` on reverse geocodes, `CD119` etc. as fallback.
-  const cd119 = Object.keys(entry).find((k) => /^CD\d+$/.test(k));
-  const raw =
-    (entry.CD as string | undefined) ??
-    (entry.BASENAME as string | undefined) ??
-    (cd119 ? (entry[cd119] as string | undefined) : undefined);
-  if (!raw || raw === "ZZ") return null;
-  const n = parseInt(raw as string, 10);
-  if (!Number.isFinite(n) || n === 0) return null;
-  return String(n);
-}
-
 async function geocodeAddress(
   address: string,
+  congress: number,
 ): Promise<GeocodingResult | null> {
   return (
-    (await geocodeViaGeocodio(address)) ??
-    (await geocodeViaCensus(address)) ??
-    (await geocodeViaPhotonCensusReverse(address))
+    (await geocodeViaGeocodio(address, congress)) ??
+    (await geocodeViaCensus(address, congress)) ??
+    (await geocodeViaPhotonCensusReverse(address, congress))
   );
+}
+
+/**
+ * The Congress whose districts to look in: the one our member list is from,
+ * which isn't always the one in session. When a Congress convenes, the list is
+ * the old one for some hours yet. With the new map it would give people a
+ * member who never represented them.
+ */
+async function congressOfMemberList(): Promise<number> {
+  // House terms end with their Congress. Not all of them, because Puerto Rico's
+  // resident commissioner serves four years, so go by the date most have.
+  const [most] = await prisma.representative.groupBy({
+    by: ["termEnd"],
+    where: { chamber: "representative", termEnd: { not: null } },
+    orderBy: { _count: { termEnd: "desc" } },
+    take: 1,
+  });
+  // The date is stored as midnight UTC. The Congress runs until noon that day.
+  return getCurrentCongress(most?.termEnd ?? new Date());
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 //  In-process geocode cache
 //
-//  The first provider in the chain (Geocodio) is BILLED, and an address→
-//  district mapping is effectively immutable until the next redistricting.
+//  The first provider in the chain (Geocodio) is BILLED, and the district an
+//  address is in only changes when new maps take effect with a new Congress,
+//  which is why the key carries the map's Congress. Only the place is kept. Who
+//  represents it is read from the database every time, so people who leave and
+//  arrive show up at once.
+//
 //  Real users also re-enter the same handful of addresses, so caching the
 //  geocode result eliminates almost all repeat billing within a warm Fluid
 //  instance. This is a cost optimization for legitimate recurring lookups —
@@ -227,14 +260,15 @@ function normalizeAddressKey(address: string): string {
 async function geocodeAddressCached(
   address: string,
 ): Promise<GeocodingResult | null> {
-  const key = normalizeAddressKey(address);
+  const congress = await congressOfMemberList();
+  const key = `${congress} ${normalizeAddressKey(address)}`;
   const now = Date.now();
 
   const hit = geocodeCache.get(key);
   if (hit && hit.expiresAt > now) return hit.result;
   if (hit) geocodeCache.delete(key);
 
-  const result = await geocodeAddress(address);
+  const result = await geocodeAddress(address, congress);
 
   // Bound memory: Map preserves insertion order, so the first key is the
   // oldest. Evict it before inserting when at capacity (simple FIFO).
@@ -321,37 +355,24 @@ export async function getRepresentativesByAddress(address: string) {
   const geo = await geocodeAddressCached(address);
   if (!geo) return null;
 
-  // Find senators for the state (always 2)
+  // Only people in office have these two chambers: somebody who has left is a
+  // "former_senator" or "former_representative". A seat nobody holds has no
+  // entry in the result, and vacantSeats() says which seat that is.
   const senators = await prisma.representative.findMany({
-    where: {
-      state: geo.state,
-      chamber: "senator",
-    },
+    where: { state: geo.state, chamber: "senator" },
   });
 
-  // Find house representative for the district
-  const houseReps = geo.district
-    ? await prisma.representative.findMany({
-        where: {
+  // Where one member speaks for a whole state or territory, the state is all
+  // there is to match on: those rows hold "At Large", or null if they're old.
+  const houseReps = await prisma.representative.findMany({
+    where: geo.district
+      ? {
           state: geo.state,
           district: geo.district,
           chamber: "representative",
-        },
-      })
-    : [];
-
-  // If district lookup didn't work, get all reps for the state as fallback.
-  // This also covers at-large states/territories (district stored as null in DB):
-  // AK, DE, ND, SD, VT, WY, plus DC and territory delegates.
-  const allReps =
-    houseReps.length === 0
-      ? await prisma.representative.findMany({
-          where: {
-            state: geo.state,
-            chamber: "representative",
-          },
-        })
-      : [];
+        }
+      : { state: geo.state, chamber: "representative" },
+  });
 
   const officials = [
     ...senators.map((s) => ({
@@ -371,12 +392,7 @@ export async function getRepresentativesByAddress(address: string) {
       termEnd: s.termEnd,
       id: s.id,
     })),
-    ...(houseReps.length > 0
-      ? houseReps
-      : allReps.length <= 3
-        ? allReps
-        : []
-    ).map((r) => ({
+    ...houseReps.map((r) => ({
       name: `${r.firstName} ${r.lastName}`,
       party: r.party,
       bioguideId: r.bioguideId,

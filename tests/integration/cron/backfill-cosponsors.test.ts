@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/backfill-cosponsors/route";
 import { server } from "../msw-server";
@@ -123,6 +123,55 @@ describe("GET /api/cron/backfill-cosponsors", () => {
       where: { billId: bill.id },
     });
     expect(rows).toHaveLength(2);
+  });
+
+  it("reads the cosponsors of a measure that failed before it got to them, once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-29") });
+    try {
+      // H.Res. 888 was filed and voted down on the same day. It had 21
+      // cosponsors; say there were two, and that we hold a row for only one.
+      const rep = await seedRepresentative({ bioguideId: "A000001" });
+      const failed = {
+        currentStatus: "fail_originating_house",
+        momentumTier: "DEAD",
+        cosponsorCount: 2,
+      };
+      const bill = await seedBill({
+        billId: "house_resolution-888-119",
+        ...failed,
+      });
+      await seedBill({
+        billId: "house_resolution-888-117",
+        congressNumber: 117,
+        ...failed,
+      });
+      server.use(
+        http.get(
+          "https://api.congress.gov/v3/bill/119/hres/888/cosponsors",
+          () =>
+            HttpResponse.json({
+              cosponsors: ["A000001", "G000596"].map((bioguideId) => ({
+                bioguideId,
+                sponsorshipDate: "2025-11-18",
+                isOriginalCosponsor: true,
+              })),
+            }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body).toMatchObject({ processed: 1, remaining: 0 });
+      expect(
+        await getTestPrisma().billCosponsor.findMany({
+          select: { billId: true, representativeId: true },
+        }),
+      ).toEqual([{ billId: bill.id, representativeId: rep.id }]);
+      expect(await (await invokeCron(GET)).json()).toMatchObject({
+        processed: 0,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails loudly (503) when congress.gov is rate-limiting cosponsor fetches", async () => {

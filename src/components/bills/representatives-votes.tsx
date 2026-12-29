@@ -6,18 +6,16 @@ import Link from "next/link";
 import { useAddress } from "@/hooks/use-address";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import type {
-  RepresentativeWithVote,
-  ChamberPassageInfo,
-  ChamberName,
-} from "@/types";
+import type { RepresentativeWithVote } from "@/types";
 import { RepPhoto } from "@/components/representatives/rep-photo";
+import { seatOf } from "@/lib/member-status";
+import type { ChamberName, ChamberPassage } from "@/lib/passage-summary";
+import { seatLabel } from "@/lib/representative-utils";
 import {
   fetchRepsForBill,
   repsForBillQueryKey,
 } from "@/lib/queries/representatives-client";
-import { shouldCombineVoiceVoteNotice } from "@/lib/representatives-display";
-import { isYesVote, isNoVote } from "@/lib/votes";
+import { isYesVote, isNoVote, voteContextLabel } from "@/lib/votes";
 
 const NO_VOTE_SENTINEL = "No vote recorded";
 
@@ -26,7 +24,7 @@ const NO_VOTE_SENTINEL = "No vote recorded";
  *
  * Wraps the shared chamber-mismatch logic (Senate "Yea"/"Nay" vs House
  * "Aye"/"No") but preserves passthrough for the synthetic display
- * sentinels this file emits ("Pending", "Did not vote", "Not yet",
+ * sentinels this file emits ("Pending", "Not yet", "No vote on record",
  * "No recorded vote") so they render as written.
  */
 function normalizeVote(vote: string): string {
@@ -39,12 +37,12 @@ function normalizeVote(vote: string): string {
  * Vote chip grammar (docs/design/roll-call.md): the word is mandatory —
  * maya and flame differ only in hue, so colour alone never carries the
  * vote. YES = maya fill + ink text; NO = flame fill + ink text; absences
- * ("Not Voting", "No record", and the synthetic pending/did-not-vote
+ * ("Not Voting", "No record", and the synthetic pending/no-vote-on-record
  * states) get a dashed hollow frame with ink-muted text. Flame is never
  * used for anything but "no".
  */
 const CHIP_BASE =
-  "inline-flex items-center px-2 py-1 text-[10.5px] font-bold tracking-[0.08em] uppercase";
+  "inline-flex shrink-0 items-center px-2 py-1 text-[10.5px] font-bold tracking-[0.08em] uppercase";
 const CHIP_DASHED = "border-[1.5px] border-dashed border-hollow text-ink-muted";
 
 function voteChipClass(vote: string) {
@@ -71,9 +69,9 @@ function chamberLabel(chamber: string | null): string {
 }
 
 function repChamberKey(rep: RepresentativeWithVote): ChamberName | null {
-  if (rep.chamber === "representative") return "house";
-  if (rep.chamber === "senator") return "senate";
-  return null;
+  const seat = seatOf(rep.chamber);
+  if (!seat) return null;
+  return seat === "senator" ? "senate" : "house";
 }
 
 function formatMonthDay(iso: string | null): string {
@@ -83,6 +81,9 @@ function formatMonthDay(iso: string | null): string {
       month: "short",
       day: "numeric",
       year: "numeric",
+      // Days are stored as midnight UTC, and vote times are Washington's,
+      // written as if they were UTC.
+      timeZone: "UTC",
     });
   } catch {
     return "";
@@ -121,31 +122,21 @@ function repSignalCaption(
 }
 
 /**
- * When the best vote we have for a rep is NOT a passage vote, label it
- * with context so a "Yes" badge on a procedural motion isn't mistaken
- * for a "Yes" on the bill itself. GovTrack only gives us a coarse
- * category (no motion text), so we avoid overclaiming — e.g. we don't
- * say "to advance this bill" for a procedural vote because it could
- * just as well be a motion to table.
+ * What goes under a rep's vote: what it was on, unless that was passage, and
+ * the chamber, if it isn't the one they sit in now. Without it, a "Yes" to
+ * setting a bill aside would read as a "Yes" to the bill.
  */
-function voteContextLabel(category: string | null): string | null {
-  if (!category) return null;
-  switch (category) {
-    case "passage":
-    case "passage_suspension":
-    case "veto_override":
-      return null; // normal passage vote, no extra context
-    case "cloture":
-      return "to end debate (cloture)";
-    case "amendment":
-      return "on an amendment";
-    case "nomination":
-      return "on a related nomination";
-    case "procedural":
-      return "on a procedural step";
-    default:
-      return null;
-  }
+function voteCaption(rep: RepresentativeWithVote): string | null {
+  if (rep.vote === NO_VOTE_SENTINEL) return null;
+  const elsewhere = rep.voteChamber && rep.voteChamber !== repChamberKey(rep);
+  return (
+    [
+      voteContextLabel(rep.voteCategory, rep.voteMotion),
+      elsewhere && `in the ${chamberLabel(rep.voteChamber!)}`,
+    ]
+      .filter(Boolean)
+      .join(", ") || null
+  );
 }
 
 function RepCard({
@@ -164,16 +155,16 @@ function RepCard({
   const [showHistory, setShowHistory] = useState(false);
   const hasHistory = rep.voteHistory && rep.voteHistory.length > 1;
   const signalText = repSignalCaption(rep, isSponsor, introducedDate);
-  const voteContext =
-    rep.vote !== NO_VOTE_SENTINEL ? voteContextLabel(rep.voteCategory) : null;
+  const voteContext = voteCaption(rep);
 
   return (
     // Identical frame for every party — member cards get the sapphire
-    // left border, never a party tint.
+    // left border, never a party tint. In a narrow card the vote goes under the
+    // name: beside it, a caption would leave the name no room.
     <div
-      className={`bg-card border-l-sapphire border border-l-4 ${muted ? "opacity-60" : ""}`}
+      className={`bg-card border-l-sapphire @container border border-l-4 ${muted ? "opacity-60" : ""}`}
     >
-      <div className="flex items-center gap-3 p-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 p-3 @sm:flex-nowrap">
         <Link
           href={`/representatives/${rep.slug || rep.bioguideId}`}
           className="flex min-w-0 flex-1 items-center gap-3 transition-opacity hover:opacity-80"
@@ -206,15 +197,17 @@ function RepCard({
             )}
           </div>
         </Link>
-        <div className="flex items-center gap-2">
-          <div className="flex min-w-0 flex-col items-end gap-0.5">
+        <div
+          className={`flex basis-full items-center gap-2 ${muted ? "pl-12" : "pl-14"} @sm:basis-auto @sm:pl-0`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2 @sm:flex-col @sm:items-end @sm:gap-0.5">
             <span
               className={`${CHIP_BASE} ${muted ? CHIP_DASHED : voteChipClass(displayVote)}`}
             >
               {voteChipLabel(displayVote)}
             </span>
             {voteContext && (
-              <span className="text-muted-foreground text-right text-xs leading-tight italic">
+              <span className="text-muted-foreground text-xs leading-tight italic @sm:max-w-28 @sm:text-right">
                 {voteContext}
               </span>
             )}
@@ -252,20 +245,16 @@ function RepCard({
             {rep.voteHistory!.map((vh, i) => (
               <div
                 key={i}
-                className="flex items-center justify-between text-xs"
+                className="flex items-center justify-between gap-3 text-xs"
               >
                 <span className="text-muted-foreground tabular-nums">
                   {chamberLabel(vh.chamber)}
-                  {vh.votedAt
-                    ? ` — ${new Date(vh.votedAt).toLocaleDateString("en-US", {
-                        month: "short",
-                        day: "numeric",
-                        year: "numeric",
-                      })}`
-                    : ""}
+                  {vh.votedAt ? ` — ${formatMonthDay(vh.votedAt)}` : ""}
+                  {vh.category !== undefined &&
+                    `, ${voteContextLabel(vh.category, vh.motion) ?? "on passage"}`}
                 </span>
                 <span
-                  className={`inline-flex items-center px-2 py-0.5 text-[10.5px] font-bold tracking-[0.08em] uppercase ${voteChipClass(vh.vote)}`}
+                  className={`inline-flex shrink-0 items-center px-2 py-0.5 text-[10.5px] font-bold tracking-[0.08em] uppercase ${voteChipClass(vh.vote)}`}
                 >
                   {voteChipLabel(vh.vote)}
                 </span>
@@ -278,182 +267,235 @@ function RepCard({
   );
 }
 
-/**
- * Single combined notice for the case where BOTH chambers passed the bill
- * without a recorded roll call AND neither chamber recorded any procedural
- * votes either. Avoids stacking two near-identical voice-vote cards (one
- * per chamber) that say the same thing twice.
- *
- * Gated by `shouldCombineVoiceVoteNotice` — see the helper for why we
- * don't combine when procedural votes exist.
- */
-function CombinedVoiceVoteNotice() {
+const HOW_CONGRESS_VOTES = "/about/how-congress-votes";
+const NO_MEMBER_VOTES = "Govroll doesn’t have how each member voted.";
+
+function Notice({
+  headline,
+  detail,
+  learnMore,
+}: {
+  headline: string;
+  detail?: string;
+  learnMore?: string;
+}) {
   return (
     <div className="bg-accent/20 rounded-lg border px-3 py-2.5 text-sm leading-relaxed">
       <p className="text-foreground">
-        <span className="font-semibold">
-          Both chambers agreed to this bill, but there&rsquo;s no per-member
-          vote to show.
-        </span>{" "}
-        <span className="text-muted-foreground">
-          Voice votes and unanimous consent don&rsquo;t produce individual
-          records — the chamber acts as a body. We can&rsquo;t tell you how each
-          member voted because that data doesn&rsquo;t exist.{" "}
-          <Link
-            href="/about/how-congress-votes"
-            className="hover:text-foreground underline underline-offset-2"
-          >
-            Learn more
-          </Link>
-          .
-        </span>
+        <span className="font-semibold">{headline}</span>
+        {detail && <span className="text-muted-foreground"> {detail}</span>}
+        {learnMore && (
+          <span className="text-muted-foreground">
+            {" "}
+            <Link
+              href={learnMore}
+              className="hover:text-foreground underline underline-offset-2"
+            >
+              Learn more
+            </Link>
+            .
+          </span>
+        )}
       </p>
     </div>
   );
 }
 
-function RejectionNotice({ passage }: { passage: ChamberPassageInfo }) {
-  const chamberName = passage.chamber === "house" ? "House" : "Senate";
-  const reason = passage.rejectionReason ?? "passage";
-
-  if (reason === "cloture") {
-    return (
-      <div className="bg-accent/20 rounded-lg border px-3 py-2.5 text-sm leading-relaxed">
-        <p className="text-foreground">
-          <span className="font-semibold">
-            The Senate couldn&rsquo;t end debate on this bill.
-          </span>{" "}
-          <span className="text-muted-foreground">
-            A cloture motion needs 60 votes to cut off debate and force a final
-            vote. Without it, the bill is filibustered and stuck — though
-            cloture can be tried again later. The cloture vote below is where
-            each senator stood.{" "}
-            <Link
-              href="/about/how-congress-votes#procedural"
-              className="hover:text-foreground underline underline-offset-2"
-            >
-              Learn more
-            </Link>
-            .
-          </span>
-        </p>
-      </div>
-    );
-  }
-
-  if (reason === "suspension") {
-    return (
-      <div className="bg-accent/20 rounded-lg border px-3 py-2.5 text-sm leading-relaxed">
-        <p className="text-foreground">
-          <span className="font-semibold">
-            The House voted on this bill under suspension of the rules and it
-            didn&rsquo;t pass.
-          </span>{" "}
-          <span className="text-muted-foreground">
-            Suspension is a fast-track procedure that requires a 2/3 majority.
-            The bill could come back under regular order, where it would only
-            need a simple majority. The suspension vote below is where each
-            member stood.{" "}
-            <Link
-              href="/about/how-congress-votes#procedural"
-              className="hover:text-foreground underline underline-offset-2"
-            >
-              Learn more
-            </Link>
-            .
-          </span>
-        </p>
-      </div>
-    );
-  }
-
+/** Both chambers passed it, and neither way leaves a record of how each member
+ *  voted. */
+function CombinedNotice({ house, senate }: Record<ChamberName, string>) {
   return (
-    <div className="bg-accent/20 rounded-lg border px-3 py-2.5 text-sm leading-relaxed">
-      <p className="text-foreground">
-        <span className="font-semibold">
-          {`The ${chamberName} voted on this bill and rejected it.`}
-        </span>{" "}
-        <span className="text-muted-foreground">
-          The vote below is where each member stood.
-        </span>
-      </p>
-    </div>
+    <Notice
+      headline={
+        house === senate
+          ? `Both chambers agreed to this bill ${house}.`
+          : `The House agreed to this bill ${house}, and the Senate ${senate}.`
+      }
+      detail="There’s no record of how each member voted."
+      learnMore={HOW_CONGRESS_VOTES}
+    />
   );
 }
 
-function ChamberNotice({ passage }: { passage: ChamberPassageInfo }) {
-  const chamberName = passage.chamber === "house" ? "House" : "Senate";
+/** ", 214-212", or nothing when the log has no count. */
+function countSuffix({ count }: ChamberPassage): string {
+  return count ? `, ${count.yeas}-${count.nays}` : "";
+}
 
-  if (passage.status === "rejected") {
-    return <RejectionNotice passage={passage} />;
-  }
+/** How a chamber passed the bill, when that left no record of how each member
+ *  voted. */
+function unrecordedMethod(passage: ChamberPassage | undefined): string | null {
+  if (passage?.status !== "passed_without_rollcall") return null;
+  return methodPhrase(passage.how);
+}
 
-  if (passage.status === "pending") {
-    // Pending + procedural votes recorded → reps have taken a
-    // position on *something* related to this bill (discharge,
-    // motion to proceed, cloture, etc.) even though final passage
-    // hasn't happened. Surface that so the notice doesn't read as
-    // "no information at all."
-    if (passage.proceduralRollCallCount > 0) {
-      return (
-        <div className="bg-accent/20 rounded-lg border px-3 py-2.5 text-sm leading-relaxed">
-          <p className="text-foreground">
-            <span className="font-semibold">
-              {`The ${chamberName} hasn\u2019t held a final vote on this bill yet.`}
-            </span>{" "}
-            <span className="text-muted-foreground">
-              But it did record a vote on a related procedural step — typically
-              a motion to bring the bill up for debate, end a filibuster, or set
-              it aside. Those votes appear below and often signal where a member
-              stands.{" "}
-              <Link
-                href="/about/how-congress-votes#procedural"
-                className="hover:text-foreground underline underline-offset-2"
-              >
-                Learn more
-              </Link>
-              .
-            </span>
-          </p>
-        </div>
-      );
-    }
-    return (
-      <div className="bg-muted/30 text-muted-foreground rounded-lg border border-dashed px-3 py-2 text-sm">
-        {`The ${chamberName} hasn\u2019t voted on this bill yet.`}
-      </div>
-    );
-  }
-
-  if (passage.status === "passed_without_rollcall") {
-    const hasProcedural = passage.proceduralRollCallCount > 0;
-    return (
-      <div className="bg-accent/20 rounded-lg border px-3 py-2.5 text-sm leading-relaxed">
-        <p className="text-foreground">
-          <span className="font-semibold">
-            {`The ${chamberName} agreed to this bill, but there’s no per-member vote to show.`}
-          </span>{" "}
-          <span className="text-muted-foreground">
-            Voice votes and unanimous consent don&rsquo;t produce individual
-            records — the chamber acts as a body. We can&rsquo;t tell you how
-            each member voted because that data doesn&rsquo;t exist.
-            {hasProcedural
-              ? " Procedural votes during consideration were recorded — those are shown below."
-              : ""}{" "}
-            <Link
-              href="/about/how-congress-votes"
-              className="hover:text-foreground underline underline-offset-2"
-            >
-              Learn more
-            </Link>
-            .
-          </span>
-        </p>
-      </div>
-    );
-  }
-
+function methodPhrase(how: ChamberPassage["how"]): string | null {
+  if (how === "voice") return "by voice vote";
+  if (how === "consent") return "by unanimous consent";
   return null;
+}
+
+function PassedNotice({ passage }: { passage: ChamberPassage }) {
+  const agreed = `The ${chamberLabel(passage.chamber)} agreed to this bill`;
+
+  switch (passage.how) {
+    case "voice":
+      return (
+        <Notice
+          headline={`${agreed} ${unrecordedMethod(passage)}.`}
+          detail="Members answer together, so there’s no record of how each one voted."
+          learnMore={HOW_CONGRESS_VOTES}
+        />
+      );
+    case "consent":
+      return (
+        <Notice
+          headline={`${agreed} ${unrecordedMethod(passage)}.`}
+          detail="Nobody objected, so there was no vote to record."
+          learnMore={HOW_CONGRESS_VOTES}
+        />
+      );
+    case "rule":
+      return (
+        <Notice
+          headline={
+            passage.earlier
+              ? `${agreed} ${methodPhrase(passage.earlier)}, and later to a new version under the terms of another resolution.`
+              : `${agreed} under the terms of another resolution.`
+          }
+          detail={`It didn’t hold a separate vote on the ${passage.earlier ? "new version" : "bill"}.`}
+        />
+      );
+    case "recorded":
+      return (
+        <Notice
+          headline={`${agreed} by a recorded vote${countSuffix(passage)}.`}
+          detail={NO_MEMBER_VOTES}
+        />
+      );
+    default:
+      return (
+        <Notice
+          headline={`${agreed}.`}
+          detail="Govroll doesn’t have a record of that vote."
+        />
+      );
+  }
+}
+
+function RejectionNotice({ passage }: { passage: ChamberPassage }) {
+  const { count, ended, rejectionReason: reason } = passage;
+  const chamber = chamberLabel(passage.chamber);
+  const isProcedural =
+    reason === "cloture" || reason === "tabled" || reason === "postponed";
+  const held = isProcedural
+    ? passage.proceduralRollCallCount
+    : passage.passageRollCallCount;
+  const missing =
+    passage.how === "recorded" && held === 0 ? ` ${NO_MEMBER_VOTES}` : "";
+
+  switch (reason) {
+    case "cloture":
+      return (
+        <Notice
+          headline="The Senate couldn’t end debate on this bill."
+          detail={`That takes 60 votes${count ? `, and it got ${count.yeas}` : ""}. ${
+            ended
+              ? "The Senate never held a final vote on it."
+              : "The Senate can try again, but it can’t hold a final vote until debate ends."
+          }${missing}`}
+          learnMore={`${HOW_CONGRESS_VOTES}#procedural`}
+        />
+      );
+    case "suspension":
+      return (
+        <Notice
+          headline={`The House voted on this bill under suspension of the rules and it didn’t pass${countSuffix(passage)}.`}
+          detail={`That fast track takes two-thirds of the vote.${
+            ended ? "" : " The House can still take it up the usual way."
+          }${missing}`}
+          learnMore={HOW_CONGRESS_VOTES}
+        />
+      );
+    case "tabled":
+      return (
+        <Notice
+          headline={
+            count
+              ? `The ${chamber} voted ${count.yeas}-${count.nays} to set this bill aside (table it).`
+              : `The ${chamber} set this bill aside (tabled it).`
+          }
+          detail={`That ends it without a vote on the bill itself.${missing}`}
+          learnMore={`${HOW_CONGRESS_VOTES}#procedural`}
+        />
+      );
+    case "postponed":
+      return (
+        <Notice
+          headline={`The ${chamber} set this bill aside (postponed it indefinitely).`}
+          detail={`That ends it without a vote on the bill itself.${missing}`}
+        />
+      );
+    case "changes":
+      return (
+        <Notice
+          headline={`The ${chamber} voted on the ${chamber === "House" ? "Senate" : "House"}’s version of this bill and didn’t agree to it.`}
+          detail={`${
+            ended
+              ? "The two never settled on one version."
+              : "The two can still try to settle on one version."
+          }${missing}`}
+        />
+      );
+    default:
+      return (
+        <Notice
+          headline={`The ${chamber} voted on this bill and it didn’t pass${countSuffix(passage)}.`}
+          detail={missing}
+        />
+      );
+  }
+}
+
+function PendingNotice({ passage }: { passage: ChamberPassage }) {
+  const chamber = chamberLabel(passage.chamber);
+  const noFinalVote = passage.unknown
+    ? `Our records don’t show whether the ${chamber} held a final vote on this bill.`
+    : passage.ended
+      ? `The ${chamber} didn’t hold a final vote on this bill before that Congress ended.`
+      : `The ${chamber} hasn’t held a final vote on this bill yet.`;
+
+  if (passage.proceduralRollCallCount > 0) {
+    return (
+      <Notice
+        headline={noFinalVote}
+        detail="It did vote on other steps, such as taking the bill up, changing it or setting it aside."
+        learnMore={`${HOW_CONGRESS_VOTES}#procedural`}
+      />
+    );
+  }
+  return (
+    <div className="bg-muted/30 text-muted-foreground rounded-lg border border-dashed px-3 py-2 text-sm">
+      {passage.ended
+        ? noFinalVote
+        : `The ${chamber} hasn’t voted on this bill yet.`}
+    </div>
+  );
+}
+
+/** What to say above a chamber's cards. When it held a vote on passage and we
+ *  have the votes, they speak for themselves. */
+function ChamberNotice({ passage }: { passage: ChamberPassage }) {
+  switch (passage.status) {
+    case "passed_without_rollcall":
+      return <PassedNotice passage={passage} />;
+    case "rejected":
+      return <RejectionNotice passage={passage} />;
+    case "pending":
+      return <PendingNotice passage={passage} />;
+    default:
+      return null;
+  }
 }
 
 export function RepresentativesVotes({ billId }: { billId: number }) {
@@ -469,8 +511,9 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
   });
   const reps: RepresentativeWithVote[] =
     (data?.representatives as RepresentativeWithVote[] | undefined) ?? [];
-  const chamberPassage: ChamberPassageInfo[] =
-    (data?.chamberPassage as ChamberPassageInfo[] | undefined) ?? [];
+  const vacancies = data?.vacancies ?? [];
+  const chamberPassage: ChamberPassage[] =
+    (data?.chamberPassage as ChamberPassage[] | undefined) ?? [];
   const sponsorBioguideId = data?.sponsorBioguideId ?? null;
   const introducedDate = data?.introducedDate ?? null;
   const loading = isFetching && reps.length === 0;
@@ -504,7 +547,9 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
           </Button>
         </div>
         <p className="text-muted-foreground text-sm">
-          Your address is only used to find your district and is never saved.{" "}
+          We use your address only to find your district. It goes to our server
+          and to the services that look up addresses, and we don&apos;t save it
+          in our database.{" "}
           <a
             href="https://github.com/howellandgibbs/govroll/blob/main/src/lib/civic-api.ts"
             target="_blank"
@@ -529,13 +574,16 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
   // roll calls either → render a single combined notice up top instead of
   // two stacked per-chamber notices that say the same thing. If either
   // chamber recorded procedural votes, fall back to per-chamber notices
-  // so the procedural caveat attaches to the correct chamber.
+  // so each one sits above the cards it's about.
   const housePassage = passageByChamber.get("house");
   const senatePassage = passageByChamber.get("senate");
-  const bothVoiceVote = shouldCombineVoiceVoteNotice(
-    housePassage,
-    senatePassage,
-  );
+  const houseMethod = unrecordedMethod(housePassage);
+  const senateMethod = unrecordedMethod(senatePassage);
+  const bothUnrecorded =
+    houseMethod !== null &&
+    senateMethod !== null &&
+    housePassage?.proceduralRollCallCount === 0 &&
+    senatePassage?.proceduralRollCallCount === 0;
 
   // Sponsorship is the strongest engagement signal a rep can have on a
   // bill — it should never be muted away by "no recorded vote" framing.
@@ -560,11 +608,13 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
         (r) =>
           repIsSponsor(r) || r.cosponsorship || r.vote !== NO_VOTE_SENTINEL,
       );
+      const noVote =
+        passage.how === "recorded" ? "No vote on record" : "No recorded vote";
       return (
         <div className="space-y-2">
-          {/* Skip per-chamber notice when the combined-voice-vote notice
-              upstream already covers both chambers. */}
-          {!bothVoiceVote && <ChamberNotice passage={passage} />}
+          {/* Skip per-chamber notice when the combined notice upstream
+              already covers both chambers. */}
+          {!bothUnrecorded && <ChamberNotice passage={passage} />}
           {repsWithSignal.map((rep) => {
             const hasVote = rep.vote !== NO_VOTE_SENTINEL;
             const sponsor = repIsSponsor(rep);
@@ -572,7 +622,7 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
               <RepCard
                 key={rep.bioguideId}
                 rep={rep}
-                displayVote={hasVote ? rep.vote : "No recorded vote"}
+                displayVote={hasVote ? rep.vote : noVote}
                 muted={!hasVote && !sponsor}
                 isSponsor={sponsor}
                 introducedDate={introducedDate}
@@ -583,97 +633,28 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
       );
     }
 
-    // When the chamber is pending and we have no votes at all, show just
-    // the notice — the reps' "No vote recorded" would be misleading.
-    const allMissing = groupReps.every((r) => r.vote === NO_VOTE_SENTINEL);
-    if (passage.status === "pending" && allMissing) {
-      return (
-        <div className="space-y-2">
-          <ChamberNotice passage={passage} />
-          {groupReps.map((rep) => {
-            const sponsor = repIsSponsor(rep);
-            return (
-              <RepCard
-                key={rep.bioguideId}
-                rep={rep}
-                displayVote="Pending"
-                muted={!sponsor}
-                isSponsor={sponsor}
-                introducedDate={introducedDate}
-              />
-            );
-          })}
-        </div>
-      );
-    }
+    // For a rep we have no vote from. Before the chamber has voted, nobody
+    // has. After it, a missing row doesn't mean they skipped the vote: the
+    // official record lists the absent as "Not Voting". Usually they weren't
+    // in Congress yet.
+    const noVote =
+      passage.status !== "pending" || passage.ended
+        ? "No vote on record"
+        : groupReps.every((r) => r.vote === NO_VOTE_SENTINEL)
+          ? "Pending"
+          : "Not yet";
 
-    // Pending chamber with some procedural votes recorded. Show the
-    // notice (which explains what procedural votes signal) alongside
-    // the rep cards. Reps without a procedural vote show "Not yet" so
-    // we don't imply absence from a vote that never happened.
-    if (passage.status === "pending") {
-      return (
-        <div className="space-y-2">
-          <ChamberNotice passage={passage} />
-          {groupReps.map((rep) => {
-            const isMissing = rep.vote === NO_VOTE_SENTINEL;
-            const sponsor = repIsSponsor(rep);
-            const displayVote = isMissing ? "Not yet" : rep.vote;
-            return (
-              <RepCard
-                key={rep.bioguideId}
-                rep={rep}
-                displayVote={displayVote}
-                muted={isMissing && !sponsor}
-                isSponsor={sponsor}
-                introducedDate={introducedDate}
-              />
-            );
-          })}
-        </div>
-      );
-    }
-
-    // Chamber rejected the bill (failed passage / cloture / suspension).
-    // The chamber DID hold a recorded vote, just not one that advanced
-    // the bill. Show the rejection notice so users don't read it as
-    // "hasn't voted yet," then surface each rep's vote.
-    if (passage.status === "rejected") {
-      return (
-        <div className="space-y-2">
-          <ChamberNotice passage={passage} />
-          {groupReps.map((rep) => {
-            const isMissing = rep.vote === NO_VOTE_SENTINEL;
-            const sponsor = repIsSponsor(rep);
-            const displayVote = isMissing ? "Did not vote" : rep.vote;
-            return (
-              <RepCard
-                key={rep.bioguideId}
-                rep={rep}
-                displayVote={displayVote}
-                muted={isMissing && !sponsor}
-                isSponsor={sponsor}
-                introducedDate={introducedDate}
-              />
-            );
-          })}
-        </div>
-      );
-    }
-
-    // Chamber has roll-call votes. Show each rep; a rep without a vote
-    // row on a chamber that DID hold a roll call was genuinely absent.
     return (
       <div className="space-y-2">
+        <ChamberNotice passage={passage} />
         {groupReps.map((rep) => {
           const isMissing = rep.vote === NO_VOTE_SENTINEL;
           const sponsor = repIsSponsor(rep);
-          const displayVote = isMissing ? "Did not vote" : rep.vote;
           return (
             <RepCard
               key={rep.bioguideId}
               rep={rep}
-              displayVote={displayVote}
+              displayVote={isMissing ? noVote : rep.vote}
               muted={isMissing && !sponsor}
               isSponsor={sponsor}
               introducedDate={introducedDate}
@@ -741,15 +722,26 @@ export function RepresentativesVotes({ billId }: { billId: number }) {
             </button>
           </div>
         </div>
-      ) : reps.length === 0 ? (
+      ) : reps.length === 0 && vacancies.length === 0 ? (
         <p className="text-muted-foreground py-2 text-base">
           No representatives found for this bill.
         </p>
       ) : (
         <div className="space-y-3">
-          {bothVoiceVote && <CombinedVoiceVoteNotice />}
+          {bothUnrecorded && (
+            <CombinedNotice house={houseMethod} senate={senateMethod} />
+          )}
           {houseReps.length > 0 && renderChamberGroup("house", houseReps)}
           {senateReps.length > 0 && renderChamberGroup("senate", senateReps)}
+          {vacancies.map((seat, i) => (
+            <p
+              key={`vacancy-${i}`}
+              className="bg-muted/30 text-muted-foreground rounded-lg border border-dashed px-3 py-2 text-sm"
+            >
+              Vacant seat: {seatLabel(seat)}. No one holds it in our current
+              list of members.
+            </p>
+          ))}
         </div>
       )}
     </div>

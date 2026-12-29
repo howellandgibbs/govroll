@@ -9,6 +9,23 @@ const BILL_TYPE_MAP: Record<string, string> = {
   senate_resolution: "sres",
 };
 
+const TYPE_FROM_API = new Map(
+  Object.entries(BILL_TYPE_MAP).map(([ours, api]) => [api, ours]),
+);
+
+/**
+ * The billId of a bill as Congress.gov's lists name it: "HR", "3684" and 117
+ * give "house_bill-3684-117". Null for a type we don't store.
+ */
+export function toBillId(
+  apiBillType: string,
+  number: string | number,
+  congress: number,
+): string | null {
+  const ours = TYPE_FROM_API.get(apiBillType.toLowerCase());
+  return ours ? `${ours}-${number}-${congress}` : null;
+}
+
 /**
  * Parses a billId like "house_bill-30-119" into components for the Congress.gov API.
  */

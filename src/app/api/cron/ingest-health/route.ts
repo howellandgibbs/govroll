@@ -29,8 +29,10 @@ import {
   type PassageVoteSignal,
   type UnreadActionSignal,
 } from "@/lib/ingest-health";
+import { STATUS_RULES } from "@/lib/recheck-bill-statuses";
 import {
   LATEST_ACTION_UNREAD,
+  ROLL_CALL_UNREAD,
   STATUS_CONTRADICTED,
   STATUS_SETTLED,
 } from "@/lib/unread-bill-actions";
@@ -155,27 +157,37 @@ export async function GET(request: Request) {
         },
       }),
       prisma.cronJob.findMany(),
-      // Recent passage-deciding roll calls on bills whose status predates the
-      // vote, with tallies, so the evaluator can tell passed from failed. Same
-      // "+ 1 day" slack as backfill-bill-actions' priority pass: Congress.gov
-      // dates the status action by day, the roll call by minute.
+      // Recent passage-deciding roll calls that a bill's stored actions don't
+      // mention, or that its status predates, with tallies so the evaluator can
+      // tell passed from failed. The "+ 1 day" is slack: Congress.gov dates the
+      // status action by day, the roll call by minute.
       prisma.$queryRaw<
         Array<
           Omit<PassageVoteSignal, "yea" | "nay"> & { yea: bigint; nay: bigint }
         >
       >`
         SELECT b."billId", b."currentStatus", b."lastActionRefreshAt",
-               rv.chamber, rv."rollCallNumber", rv.category,
-               min(rv."votedAt") AS "votedAt",
-               count(*) FILTER (WHERE rv.vote IN ('Yea', 'Aye')) AS yea,
-               count(*) FILTER (WHERE rv.vote IN ('Nay', 'No')) AS nay
-        FROM "RepresentativeVote" rv
-        JOIN "Bill" b ON b.id = rv."billId"
-        WHERE rv.category IN (${Prisma.join(PASSAGE_VOTE_CATEGORIES)})
-          AND rv."votedAt" >= ${statusLagSince}
-          AND b."currentStatus" IN (${Prisma.join(PRE_PASSAGE_STATUSES)})
-          AND rv."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
-        GROUP BY b.id, rv.chamber, rv."rollCallNumber", rv.category
+               v.chamber, v."rollCallNumber", v.category, v."votedAt",
+               v.yea, v.nay, ${ROLL_CALL_UNREAD} AS unread
+        FROM (
+          SELECT rv."billId", rv.chamber, rv."rollCallNumber", rv.category,
+                 min(rv."votedAt") AS "votedAt",
+                 count(*) FILTER (WHERE rv.vote IN ('Yea', 'Aye')) AS yea,
+                 count(*) FILTER (WHERE rv.vote IN ('Nay', 'No')) AS nay
+          FROM "RepresentativeVote" rv
+          WHERE rv.category IN (${Prisma.join(PASSAGE_VOTE_CATEGORIES)})
+            AND rv."votedAt" >= ${statusLagSince}
+          GROUP BY rv."billId", rv.chamber, rv."rollCallNumber", rv.category
+        ) v
+        JOIN "Bill" b ON b.id = v."billId"
+        WHERE NOT ${STATUS_SETTLED}
+          AND (
+            ${ROLL_CALL_UNREAD}
+            OR (
+              b."currentStatus" IN (${Prisma.join(PRE_PASSAGE_STATUSES)})
+              AND v."votedAt" > b."currentStatusDate" + INTERVAL '1 day'
+            )
+          )
       `,
       // Bills whose latest action we haven't read, so their status may be
       // behind: the ones backfill-bill-actions reads first.
@@ -277,7 +289,11 @@ export async function GET(request: Request) {
       ),
       ...evaluateBillStatusLag(now, votes),
       ...evaluateUnreadActions(now, unreadActions),
-      ...evaluateBillContentLag(now, movedBills),
+      ...evaluateBillContentLag(
+        now,
+        movedBills,
+        updatedByKey.get(STATUS_RULES) ?? null,
+      ),
     ];
 
     if (breaches.length > 0) {
