@@ -17,7 +17,9 @@ export default function PrivacyPage() {
         <h1 className="text-ink text-4xl font-bold tracking-tight sm:text-5xl">
           Privacy Policy
         </h1>
-        <p className="text-ink-muted text-base">Last updated: April 15, 2026</p>
+        <p className="text-ink-muted text-base">
+          Last updated: December 28, 2026
+        </p>
       </header>
 
       <div className="text-ink-muted space-y-14 pt-10 text-base leading-7">
@@ -77,18 +79,39 @@ export default function PrivacyPage() {
             </ul>
           </Sub>
 
-          <Sub title="Information stored on your device only">
+          <Sub title="Your address">
             <ul className="marker:text-hollow list-disc space-y-2 pl-5">
-              <Item label="Your address">
+              <Item label="In your browser">
                 when you enter your address to find your representatives, it is
-                stored in your browser&apos;s local storage. It is not saved to
-                any Govroll account or database. You can clear it at any time by
+                stored in your browser&apos;s local storage, with a cookie that
+                says only that an address is saved. It is not saved to any
+                Govroll account or database. You can clear it at any time by
                 changing your address or clearing your browser storage.
+              </Item>
+              <Item label="Suggestions as you type">
+                from the third character, your browser sends what you type in
+                the address box to Photon, an address search run by komoot, a
+                company in Germany.
+              </Item>
+              <Item label="Finding your district">
+                when you submit an address, your browser sends it to our server,
+                and sends it again on later visits to pages that use it, such as
+                a bill&apos;s page. Our server passes it on to address-lookup
+                services to find your state and congressional district, trying
+                one after another until one has the answer. These may include
+                Geocodio, the U.S. Census Bureau geocoder, and Photon.
+              </Item>
+              <Item label="On our server">
+                the address and the district we found for it are kept in memory,
+                so that we do not have to ask twice. That copy is used for up to
+                24 hours and is gone when the server restarts. The address is
+                not written to our database, application logs, analytics, or
+                error alerts.
               </Item>
             </ul>
             <p className="pt-2">
-              Looking up your representatives is a stateless server-side proxy.
-              We would prefer to geocode directly in your browser, but the{" "}
+              We would prefer to find your district directly in your browser,
+              but the{" "}
               <a
                 href="https://geocoding.geo.census.gov/"
                 className="text-ink decoration-rule hover:decoration-ink underline underline-offset-2"
@@ -98,14 +121,9 @@ export default function PrivacyPage() {
                 U.S. Census Bureau geocoder
               </a>{" "}
               — the public dataset that maps an address to a congressional
-              district — does not accept direct browser calls. So we relay the
-              request: your address is POSTed to our server, forwarded to the
-              Census geocoder to resolve a state and district, and discarded
-              when the request ends. It is held only in the memory of a single
-              request and is not written to our database, application logs,
-              analytics, or error alerts. Your browser keeps the one canonical
-              copy. If a public geocoder ever supports direct browser calls, we
-              will move this step fully client-side.
+              district — does not accept ordinary browser requests from other
+              websites. If a public geocoder ever supports direct browser calls,
+              we will move this step fully client-side.
             </p>
           </Sub>
 
@@ -117,10 +135,11 @@ export default function PrivacyPage() {
                 without signing out.
               </Item>
               <Item label="Server logs">
-                our hosting provider (Vercel) records standard request metadata
-                — IP address, user agent, URL, timestamp, response code — for
-                security, abuse prevention, and operational purposes. These logs
-                are retained for up to 30 days.
+                our hosting provider (Google Cloud) and Cloudflare, which all
+                traffic to the site passes through, record standard request
+                metadata — IP address, user agent, URL, timestamp, response code
+                — for security, abuse prevention, and operational purposes. The
+                logs we keep are retained for up to 30 days.
               </Item>
             </ul>
             <p className="pt-2">
@@ -161,8 +180,15 @@ export default function PrivacyPage() {
             has its own privacy policy governing how it handles data.
           </p>
           <ul className="marker:text-hollow list-disc space-y-2 pl-5">
-            <Item label="Vercel">
-              website hosting, function execution, CDN, and request logging.
+            <Item label="Google Cloud">
+              website hosting, function execution, and request logging.
+            </Item>
+            <Item label="Cloudflare">
+              carries all traffic between your browser and our server. It keeps
+              copies of public pages to serve them faster, filters out abusive
+              traffic, and may set a cookie after checking that a visitor is not
+              a bot. It also forwards the email sent to our govroll.com
+              addresses.
             </Item>
             <Item label="Supabase">
               managed Postgres database and authentication (including the Google
@@ -175,6 +201,14 @@ export default function PrivacyPage() {
             <Item label="U.S. Census Bureau geocoding API">
               converts an address you provide into a state and congressional
               district. Governed by the Census Bureau&apos;s privacy notice.
+            </Item>
+            <Item label="Geocodio">
+              may also be asked for the state and congressional district of an
+              address you provide.
+            </Item>
+            <Item label="Photon, run by komoot">
+              suggests addresses as you type, and locates an address when the
+              other lookup services cannot.
             </Item>
             <Item label="Anthropic">
               primary AI provider. Generates plain-language bill summaries from
@@ -362,7 +396,8 @@ export default function PrivacyPage() {
             </ul>
             <p className="mt-3">
               The categories of personal information we collect are: identifiers
-              (email, account ID), commercial information (donation history),
+              (email, account ID, and the address you enter to find your
+              representatives), commercial information (donation history),
               internet activity (request logs), and user-generated content
               (comments, display name). We honor the Global Privacy Control
               (GPC) signal as a valid opt-out preference signal.
