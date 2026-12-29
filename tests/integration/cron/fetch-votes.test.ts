@@ -186,7 +186,10 @@ const noSuchVote = () =>
  * is the first vote of a year that's over; past its last one there's no file.
  * Returns the files requested, as "2026/314".
  */
-function mockHouse(rolls: Parameters<typeof houseRollXml>[0][]): string[] {
+function mockHouse(
+  rolls: Parameters<typeof houseRollXml>[0][],
+  noFile = noSuchVote,
+): string[] {
   const requested: string[] = [];
   server.use(
     http.get("https://clerk.house.gov/evs/:year/:file", ({ params }) => {
@@ -212,7 +215,7 @@ function mockHouse(rolls: Parameters<typeof houseRollXml>[0][]): string[] {
               voters: [],
             }),
           )
-        : noSuchVote();
+        : noFile();
     }),
   );
   return requested;
@@ -1662,8 +1665,7 @@ describe("GET /api/cron/fetch-votes", () => {
     expect(await cursorKeys()).toEqual(["fetch-votes-senate"]);
   });
 
-  describe('the Clerk\'s "could not be read"', () => {
-    // Since Dec 29 2026 it says so for any vote that hasn't happened yet.
+  describe("a number the Clerk has no file for", () => {
     const vote = (roll: number, day: string) => ({
       roll,
       day,
@@ -1671,6 +1673,20 @@ describe("GET /api/cron/fetch-votes", () => {
       question: "On Passage",
       voters: [{ bioguideId: "H000009", vote: "Yea" }],
     });
+
+    // Only the first may be a passing fault. The others fail the run when they
+    // turn up where a vote should be.
+    const answers: [string, () => HttpResponse<string>][] = [
+      ['a 500, "could not be read" (since Dec 29 2026)', noSuchVote],
+      [
+        "an error document (before that)",
+        () =>
+          HttpResponse.text(
+            '<xml>Error sanitizing file "roll315.xml". Please try again.</xml>',
+          ),
+      ],
+      ["a 404", () => HttpResponse.text("", { status: 404 })],
+    ];
 
     async function storedRolls() {
       const votes = await getTestPrisma().representativeVote.findMany({
@@ -1687,35 +1703,92 @@ describe("GET /api/cron/fetch-votes", () => {
       await seedBill({ billId: "house_bill-9-119" });
     });
 
-    it("ends the list, and the newest day's votes are stored", async () => {
-      mockHouse([vote(1, etDay(1)), vote(2, etDay(0))]);
+    it.each(answers)("ends the list: %s", async (_, noFile) => {
+      mockHouse([vote(1, etDay(1)), vote(2, etDay(0))], noFile);
 
       const body = await (await invokeCron(GET)).json();
+      expect(body.ok).toBe(true);
       expect(body.upstreamPaused).toBeUndefined();
       expect(await storedRolls()).toEqual([1, 2]);
       expect(await cursorKeys()).toContain("fetch-votes-house");
     });
 
-    it("stops the House when newer votes are on file", async () => {
-      mockHouse([vote(1, etDay(1)), vote(2, etDay(1)), vote(3, etDay(0))]);
-      server.use(
-        http.get("https://clerk.house.gov/evs/2026/roll002.xml", noSuchVote),
-      );
+    it.each(answers)(
+      "stops the House when newer votes are on file: %s",
+      async (_, noFile) => {
+        mockHouse(
+          [vote(1, etDay(1)), vote(2, etDay(1)), vote(3, etDay(0))],
+          noFile,
+        );
+        server.use(
+          http.get("https://clerk.house.gov/evs/2026/roll002.xml", noFile),
+        );
 
+        const body = await (await invokeCron(GET)).json();
+        expect(body.ok).toBe(noFile === noSuchVote);
+        expect(await storedRolls()).toEqual([1]);
+        const { cursor } = await getTestPrisma().ingestCursor.findUniqueOrThrow(
+          {
+            where: { key: "fetch-votes-house" },
+          },
+        );
+        expect(cursor.toISOString().slice(0, 10)).toBe(etDay(1));
+      },
+    );
+
+    it.each(answers)(
+      "stops the House when there's no file for any vote: %s",
+      async (_, noFile) => {
+        server.use(http.get("https://clerk.house.gov/evs/*", noFile));
+
+        const body = await (await invokeCron(GET)).json();
+        expect(body.ok).toBe(noFile === noSuchVote);
+        expect(await cursorKeys()).toEqual(["fetch-votes-senate"]);
+      },
+    );
+
+    it("stops the House at two in a row when we hold a later vote", async () => {
+      mockHouse([1, 2, 3].map((roll) => vote(roll, etDay(1))));
+      await invokeCron(GET);
+      expect(await storedRolls()).toEqual([1, 2, 3]);
+
+      server.use(
+        ...["roll002.xml", "roll003.xml"].map((file) =>
+          http.get(`https://clerk.house.gov/evs/2026/${file}`, noSuchVote),
+        ),
+      );
       const body = await (await invokeCron(GET)).json();
       expect(body.upstreamPaused).toBe(true);
-      const { cursor } = await getTestPrisma().ingestCursor.findUniqueOrThrow({
-        where: { key: "fetch-votes-house" },
-      });
-      expect(cursor.toISOString().slice(0, 10)).toBe(etDay(1));
     });
 
-    it("stops the House when it's the answer for every vote", async () => {
-      server.use(http.get("https://clerk.house.gov/evs/*", noSuchVote));
+    it.each([
+      { times: "once", options: { once: true }, paused: undefined },
+      { times: "every time", options: {}, paused: true },
+    ])(
+      "asks again when the number after it fails, here $times",
+      async ({ options, paused }) => {
+        mockHouse([vote(1, etDay(1))]);
+        server.use(
+          http.get(
+            "https://clerk.house.gov/evs/2026/roll003.xml",
+            () => HttpResponse.text("", { status: 503 }),
+            options,
+          ),
+        );
 
-      const body = await (await invokeCron(GET)).json();
-      expect(body.upstreamPaused).toBe(true);
-      expect(await cursorKeys()).toEqual(["fetch-votes-senate"]);
+        const body = await (await invokeCron(GET)).json();
+        expect(body.ok).toBe(true);
+        expect(body.upstreamPaused).toBe(paused);
+      },
+    );
+
+    it("stops the House when the answer is a new one, and stores what it read", async () => {
+      mockHouse([vote(1, etDay(1)), vote(2, etDay(0))], () =>
+        HttpResponse.text("", { status: 403 }),
+      );
+
+      expect((await invokeCron(GET)).status).toBe(500);
+      expect(await storedRolls()).toEqual([1, 2]);
     });
   });
 

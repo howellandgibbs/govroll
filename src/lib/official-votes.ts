@@ -46,13 +46,13 @@ const http = axios.create({
 
 /** GET, retrying only transient failures: a refusal (senate.gov's WAF 403), a
  *  404 or a redirect is an answer, and asking again just repeats it. So is the
- *  Clerk's 500 for a vote it has no file for. */
+ *  Clerk's 500 for a number it has no file for. */
 function get(url: string, config?: AxiosRequestConfig) {
   return withRetry(
     () => http.get<string>(url, config),
     2,
     1000,
-    (error) => isTransientCongressError(error) && !clerkHasNoFile(error),
+    (error) => isTransientCongressError(error) && !clerkCouldNotRead(error),
   );
 }
 
@@ -337,9 +337,8 @@ export function congressForYear(year: number): {
 
 /**
  * Parse one Clerk roll-call file. Returns null when the body isn't a roll
- * call: until Dec 29 2026 the Clerk answered a not-yet-published roll number
- * with a 200 and a one-line error document (see clerkHasNoFile for what it
- * does now).
+ * call: until Dec 29 2026 the Clerk answered a number it had no file for with
+ * a 200 and a one-line error document.
  */
 export async function parseHouseRollCall(
   xml: string,
@@ -390,59 +389,65 @@ export async function parseHouseRollCall(
   };
 }
 
-function houseRollCallUrl(year: number, n: number): string {
-  return `https://clerk.house.gov/evs/${year}/roll${String(n).padStart(3, "0")}.xml`;
-}
-
-/** Fetch roll call `n` of the session that began in `year`; null when the
- *  Clerk hasn't published it. */
+/**
+ * Fetch roll call `n` of the session that began in `year`; null when the House
+ * hasn't taken it yet.
+ *
+ * The files come without a list (the Clerk's own is still on its old server,
+ * clerk.house.gov/evslegacy/2026/index.asp), so the newest vote is found by
+ * asking for the next number until there's no file for it. That's the end only
+ * if the number before has a file, the number after doesn't, and we hold no
+ * newer vote of that session (`newestHeld`). Before a session's first vote
+ * comes the last session's first, which shows that the Clerk is serving files
+ * at all. Otherwise an outage, an address that moved or a broken file would
+ * pass for the end.
+ */
 export async function fetchHouseRollCall(
   year: number,
   n: number,
+  newestHeld = 0,
 ): Promise<ParsedRollCall | null> {
+  const asked = await askClerk(year, n);
+  if (!(asked instanceof Error)) return asked;
+  if (n <= newestHeld) throw asked;
+  const before = await (n > 1 ? askClerk(year, n - 1) : askClerk(year - 1, 1));
+  const after = await askClerk(year, n + 1);
+  if (before instanceof Error || !(after instanceof Error)) throw asked;
+  return null;
+}
+
+/** A roll call, or the error that stands for "no file with that number": a
+ *  404, a document that isn't a roll call (the Clerk's answer until Dec 29
+ *  2026) or clerkCouldNotRead (since then). Any other failure is thrown. */
+async function askClerk(
+  year: number,
+  n: number,
+): Promise<ParsedRollCall | Error> {
+  const url = `https://clerk.house.gov/evs/${year}/roll${String(n).padStart(3, "0")}.xml`;
   try {
-    const res = await get(houseRollCallUrl(year, n));
-    return parseHouseRollCall(res.data);
+    const { data } = await get(url);
+    return (
+      (await parseHouseRollCall(data)) ?? new Error(`${url} isn't a roll call`)
+    );
   } catch (error) {
-    if (axios.isAxiosError(error) && error.response?.status === 404) {
-      return null;
+    if (
+      axios.isAxiosError(error) &&
+      (error.response?.status === 404 || clerkCouldNotRead(error))
+    ) {
+      return error;
     }
-    if (clerkHasNoFile(error) && (await isNextHouseVote(year, n))) return null;
     throw error;
   }
 }
 
-/** The Clerk's answer for a vote it has no file for, since Dec 29 2026: a 500
- *  saying "The vote file could not be read. Please try again later." */
-function clerkHasNoFile(error: unknown): boolean {
+/** A 500 saying "The vote file could not be read. Please try again later.",
+ *  which the Clerk has sent since Dec 29 2026 for any number without a file. */
+function clerkCouldNotRead(error: unknown): boolean {
   return (
     axios.isAxiosError(error) &&
     error.response?.status === 500 &&
     /vote file could not be read/i.test(String(error.response.data))
   );
-}
-
-/**
- * Whether `n` is the number the House's next vote will get: the Clerk serves
- * the vote before it and not the one after it.
- *
- * Its "could not be read" may also be meant literally. Taking an outage, or one
- * broken file with newer votes behind it, for the end of the list would stop
- * the House's votes without anybody hearing of it.
- */
-async function isNextHouseVote(year: number, n: number): Promise<boolean> {
-  const before = n > 1 ? { year, n: n - 1 } : { year: year - 1, n: 1 };
-  return (
-    (await servesHouseRollCall(before.year, before.n)) &&
-    !(await servesHouseRollCall(year, n + 1))
-  );
-}
-
-async function servesHouseRollCall(year: number, n: number): Promise<boolean> {
-  const res = await http.get<string>(houseRollCallUrl(year, n), {
-    validateStatus: () => true,
-  });
-  return res.status === 200 && (await parseHouseRollCall(res.data)) !== null;
 }
 
 // ── Senate ──────────────────────────────────────────────────────────────────

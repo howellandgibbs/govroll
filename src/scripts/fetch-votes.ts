@@ -111,6 +111,8 @@ interface DayVotes {
   partial: boolean;
   /** Votes the source lists for the day but hasn't posted yet. */
   unpublished?: number[];
+  /** The error that cut the day short: keep what was read, then stop there. */
+  failure?: unknown;
 }
 
 /** Reads one chamber's roll calls day by day, keeping its place across days. */
@@ -122,6 +124,8 @@ type DayReader = (
 /** Where the House walk resumes within one session. */
 interface HouseWalk {
   next: number;
+  /** The session's newest roll call we hold. A backfill starts far before it. */
+  newestHeld: number;
   /** A fetched roll call dated after the day being processed. */
   pending: ParsedRollCall | null;
   /** The Clerk hasn't published roll `next` yet — nothing newer exists. */
@@ -134,6 +138,10 @@ interface HouseWalk {
  * and reads forward, holding back a roll call dated after the current day
  * until the loop reaches it. The first roll number not yet published ends the
  * House walk for that session.
+ *
+ * So every walk ends by asking for a vote that hasn't happened, and the Clerk
+ * can change how it answers that, as it did on Dec 29 2026. An answer we don't
+ * know stops the House, but the votes read before it are still stored.
  */
 function houseReader(): DayReader {
   const walks = new Map<number, HouseWalk>();
@@ -142,9 +150,13 @@ function houseReader(): DayReader {
     for (const year of sessionYears(day)) {
       let walk = walks.get(year);
       if (!walk) {
-        const newest = await newestStoredHouseRoll(year, day);
+        const newest = await newestStoredHouseRoll(
+          year,
+          new Date(`${day}T00:00:00Z`),
+        );
         walk = {
           next: newest + 1,
+          newestHeld: await newestStoredHouseRoll(year, opening(year + 1)),
           pending: null,
           // In the first days of January, a session that is ending has votes on
           // file. With none, the walk began in a year whose earlier votes we
@@ -157,7 +169,11 @@ function houseReader(): DayReader {
         if (pastDeadline()) return { rollCalls, partial: true };
         let rc = walk.pending;
         if (!rc) {
-          rc = await fetchHouseRollCall(year, walk.next);
+          try {
+            rc = await fetchHouseRollCall(year, walk.next, walk.newestHeld);
+          } catch (failure) {
+            return { rollCalls, partial: false, failure };
+          }
           await delay(FETCH_SPACING_MS);
         }
         if (!rc) {
@@ -348,6 +364,7 @@ export async function fetchVotesFunction(opts: FetchVotesOptions = {}) {
             rollCalls,
             partial,
             unpublished = [],
+            failure,
           } = await w.read(day, pastDeadline);
           // Write whatever was gathered — rows are idempotent, so a partial
           // day is safe to keep — but only advance the cursor past a complete
@@ -365,6 +382,7 @@ export async function fetchVotesFunction(opts: FetchVotesOptions = {}) {
                 ? " (partial — deadline reached, redoing next run)"
                 : ""),
           );
+          if (failure) throw failure;
           if (partial) break walk;
 
           if (unpublished.length + leftOut.length > 0 && !w.heldAt) {
@@ -482,24 +500,26 @@ async function resolveStart(
   return { from: easternDay(overlapStart.toDate()), waitedOut: false };
 }
 
+/** The noon the session of `year` opens, in the votes' ET wall-clock time. */
+function opening(year: number): Date {
+  return new Date(Date.UTC(year, 0, 3, 12));
+}
+
 /**
  * Highest House roll number stored for the session that began in `year` and
- * cast before `day` (0 if none). Roll numbers restart every session, so the
+ * cast before `before` (0 if none). Roll numbers restart every session, so the
  * lookup starts at the noon it opened. Only bill-linked roll calls are stored,
  * so a few non-bill roll calls after it get re-read — cheap and idempotent.
  */
 async function newestStoredHouseRoll(
   year: number,
-  day: string,
+  before: Date,
 ): Promise<number> {
   const row = await prisma.representativeVote.aggregate({
     _max: { rollCallNumber: true },
     where: {
       chamber: "house",
-      votedAt: {
-        gte: new Date(Date.UTC(year, 0, 3, 12)),
-        lt: new Date(`${day}T00:00:00Z`),
-      },
+      votedAt: { gte: opening(year), lt: before },
     },
   });
   return row._max.rollCallNumber ?? 0;
