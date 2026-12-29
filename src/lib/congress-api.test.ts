@@ -8,6 +8,7 @@ import {
   fetchBillActions,
   fetchBillCosponsors,
   fetchBillMetadata,
+  fetchLawBillIds,
   fetchOfficialBillTitle,
   isQuotaError,
   isTransientCongressError,
@@ -300,6 +301,35 @@ describe("fetchBillCosponsors pagination", () => {
   });
 });
 
+describe("fetchLawBillIds", () => {
+  it("lists a Congress's laws, public and private, under our own ids", async () => {
+    server.use(
+      http.get("https://api.congress.gov/v3/law/119", () =>
+        HttpResponse.json({
+          bills: [
+            {
+              type: "HJRES",
+              number: "20",
+              laws: [{ number: "119-1", type: "Public Law" }],
+            },
+            {
+              type: "S",
+              number: "5",
+              laws: [{ number: "119-1", type: "Private Law" }],
+            },
+            { type: "S" }, // no number, so there's no bill to name
+          ],
+        }),
+      ),
+    );
+
+    expect(await fetchLawBillIds(119)).toEqual([
+      "house_joint_resolution-20-119",
+      "senate_bill-5-119",
+    ]);
+  });
+});
+
 describe("fetchOfficialBillTitle", () => {
   it("returns the bill title when present", async () => {
     server.use(
@@ -544,7 +574,13 @@ describe("429 quota is surfaced, not laundered into empty results", () => {
   });
 
   describe("CRS summaries of a rewritten bill", () => {
-    const summaryOf = async (text: string) => {
+    const chosenFrom = async (
+      summaries: Array<{
+        text: string;
+        updateDate: string;
+        [k: string]: string;
+      }>,
+    ) => {
       server.use(
         http.get("https://api.congress.gov/v3/bill/119/hr/185", () =>
           HttpResponse.json({ bill: { title: "Title" } }),
@@ -556,13 +592,13 @@ describe("429 quota is surfaced, not laundered into empty results", () => {
           HttpResponse.json({ titles: [] }),
         ),
         http.get("https://api.congress.gov/v3/bill/119/hr/185/summaries", () =>
-          HttpResponse.json({
-            summaries: [{ text, updateDate: "2026-12-01" }],
-          }),
+          HttpResponse.json({ summaries }),
         ),
       );
       return (await fetchBillMetadata(119, "hr", 185))?.shortText;
     };
+    const summaryOf = (text: string) =>
+      chosenFrom([{ text, updateDate: "2026-12-01" }]);
 
     // H.R. 185's, as CRS published it when the House took up the rewrite.
     it("keeps the analysis of the new text and drops the old one", async () => {
@@ -581,6 +617,50 @@ describe("429 quota is surfaced, not laundered into empty results", () => {
           `<p><em>The following analysis is based on&nbsp;<a href="https://docs.house.gov/x.pdf">draft bill text</a> that was made available by the House of Representatives.</em></p><p><strong>Extensions Act, 2027</strong></p><p>This bill provides appropriations.</p>`,
         ),
       ).toBe("This bill provides appropriations.");
+    });
+
+    it("takes the latest version's summary, not the one edited last", async () => {
+      // H.R. 185's on Dec 17 2026, the day it became law. The introduced bill's
+      // was edited half an hour after the passed one's.
+      const summaries = [
+        {
+          versionCode: "00",
+          actionDesc: "Introduced in House",
+          actionDate: "2025-01-04",
+          updateDate: "2026-12-17T16:34:01Z",
+          text: "<p><strong>Responsible Legislating Act</strong></p><p>This bill establishes or modifies various federal programs.</p>",
+        },
+        {
+          versionCode: "53",
+          actionDesc: "Passed House",
+          actionDate: "2026-12-02",
+          updateDate: "2026-12-17T16:02:46Z",
+          text: "<p><strong>Epstein Files Transparency Act II</strong></p><p>This bill strengthens the disclosure requirements.</p>",
+        },
+      ];
+      const passed = "This bill strengthens the disclosure requirements.";
+      expect(await chosenFrom(summaries)).toBe(passed);
+      expect(await chosenFrom(summaries.toReversed())).toBe(passed);
+    });
+
+    it("takes the one edited last when two versions share a day", async () => {
+      // H.Res. 590 was introduced and reported on the same day.
+      const onJuly17 = (updateDate: string, text: string) => ({
+        actionDate: "2025-07-17",
+        updateDate,
+        text: `<p>${text}</p>`,
+      });
+      const reported =
+        "This resolution adopts H.R. 4, the Rescissions Act of 2025, as amended by the Senate.";
+      expect(
+        await chosenFrom([
+          onJuly17(
+            "2026-07-07T15:09:07Z",
+            "This resolution provides for the consideration of the Senate amendment to H.R. 4 (Rescissions Act of 2025).",
+          ),
+          onJuly17("2026-07-08T19:34:37Z", reported),
+        ]),
+      ).toBe(reported);
     });
 
     it("leaves an ordinary summary alone", async () => {

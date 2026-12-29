@@ -16,6 +16,8 @@ import {
 import { parseBillId } from "../lib/parse-bill-id";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
 import { fetchBillTextFromGovInfo } from "../lib/govinfo";
+import { PARSER_REPAIRED_AT } from "../lib/stale-bill-content";
+import { Prisma } from "../generated/prisma/client";
 
 /**
  * Parse raw XML or text into a consolidated fullText string.
@@ -278,23 +280,47 @@ export async function fetchBillTextFunction(
           if (existing?.fullText) {
             // Already have this version with text — skip download, but track for latestFullText
             latestFullText = existing.fullText;
-            // A copy from GovInfo was dated the day we fetched it. Left that
-            // way, the introduced text can outrank a version passed since.
-            const versionDate = version.date ? new Date(version.date) : null;
+            // A copy from GovInfo was dated the day we fetched it, and named
+            // by its code. Left that way, the introduced text can outrank a
+            // version passed since. Congress.gov doesn't date an enrolled bill.
+            const versionDate = version.date
+              ? new Date(version.date)
+              : existing.versionDate;
             if (
-              versionDate &&
-              versionDate.getTime() !== existing.versionDate.getTime()
+              versionDate.getTime() !== existing.versionDate.getTime() ||
+              version.type !== existing.versionType
             ) {
               await prisma.billTextVersion.update({
                 where: { id: existing.id },
                 data: { versionDate, versionType: version.type },
               });
             }
-            continue;
+            if (existing.createdAt >= PARSER_REPAIRED_AT) continue;
           }
 
           // Download and parse text for this version
           const fullText = await downloadAndParse(version, bill.billId);
+          // Rate limit between downloads
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+
+          if (existing?.fullText) {
+            if (!fullText) contentRead = false; // still to be checked
+            // The old parser only ever left words out, so a copy that isn't
+            // longer has nothing to add. One that starts with a tag is the page
+            // as it came, for want of XML we can read.
+            if (
+              !fullText ||
+              fullText.startsWith("<") ||
+              fullText.length <= existing.fullText.length
+            )
+              continue;
+            // The AI's account of what changed compared this text with the
+            // version before, or the version after with this one.
+            await prisma.billTextVersion.updateMany({
+              where: { billId: bill.id, changeSummary: { not: null } },
+              data: { changeSummary: null },
+            });
+          }
 
           // Upsert the version record. textLength mirrors fullText: set it
           // whenever we write text so the size-threshold scans never need
@@ -306,7 +332,11 @@ export async function fetchBillTextFunction(
               fullText: fullText || undefined,
               textLength: fullText ? fullText.length : undefined,
               versionType: version.type,
-              versionDate: version.date ? new Date(version.date) : new Date(),
+              versionDate: version.date ? new Date(version.date) : undefined,
+              // Captions describe the text they were written from.
+              sectionCaptions: Prisma.DbNull,
+              captionsModel: null,
+              captionsCreatedAt: null,
             },
             create: {
               billId: bill.id,
@@ -327,9 +357,15 @@ export async function fetchBillTextFunction(
           console.log(
             `  ${versionCode.toUpperCase()} (${version.type}) — ${fullText ? `${fullText.length} chars` : "no text"}`,
           );
+        }
 
-          // Rate limit between downloads
-          await new Promise((resolve) => setTimeout(resolve, 1000));
+        // The old parser's texts have been checked. That includes one
+        // Congress.gov no longer lists, which can't be read again.
+        if (contentRead) {
+          await prisma.billTextVersion.updateMany({
+            where: { billId: bill.id, createdAt: { lt: PARSER_REPAIRED_AT } },
+            data: { createdAt: new Date() },
+          });
         }
 
         // Update Bill.fullText with the latest version's text, and stamp

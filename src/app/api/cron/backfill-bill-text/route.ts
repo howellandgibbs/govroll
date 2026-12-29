@@ -6,9 +6,15 @@ import { fetchBillTextFunction } from "@/scripts/fetch-bill-text";
 import { isQuotaError } from "@/lib/congress-api";
 import { reportError } from "@/lib/error-reporting";
 import { runWithConcurrency } from "@/lib/concurrency";
-import { getCurrentCongress } from "@/lib/momentum";
 import { ENDED_CONGRESS_TEXT_RETRY_DAYS } from "@/lib/on-demand-bill-text";
-import { CHANGED_BILL_SHARE, findChangedBills } from "@/lib/stale-bill-content";
+import {
+  CHANGED_BILL_SHARE,
+  findChangedBills,
+  markWholeTexts,
+  oldestFollowedCongress,
+  startReadingRules,
+} from "@/lib/stale-bill-content";
+import { dateUndatedTexts } from "@/lib/text-version-dates";
 
 /**
  * GET /api/cron/backfill-bill-text
@@ -20,10 +26,11 @@ import { CHANGED_BILL_SHARE, findChangedBills } from "@/lib/stale-bill-content";
  * is what stops permanently-unavailable bills (H.R. 6833, etc.) from
  * blocking the queue head forever.
  *
- * Bills Congress has changed since we last read them take up to
- * CHANGED_BILL_SHARE of the batch (see lib/stale-bill-content). Reading a
- * bill's text reads its titles and summary too, so a passed or rewritten bill
- * doesn't keep the name and text it was introduced with.
+ * Bills Congress has changed since we last read them, or whose text we know to
+ * be wrong, take up to CHANGED_BILL_SHARE of the batch (see
+ * lib/stale-bill-content). Reading a bill's text reads its titles and summary
+ * too, so a passed or rewritten bill doesn't keep the name and text it was
+ * introduced with.
  *
  * Protected by CRON_SECRET. Each call processes up to `limit` bills
  * selected from all bills missing text, regardless of momentum tier — a
@@ -34,11 +41,11 @@ import { CHANGED_BILL_SHARE, findChangedBills } from "@/lib/stale-bill-content";
  * we can ingest ~24 bills per invocation instead of 6, which keeps up
  * with the ~60-120 bills/day of new legislation.
  *
- * Bills from an ended Congress ride a slow lane: after their first attempt
- * they only come back around every ENDED_CONGRESS_TEXT_RETRY_DAYS. Their
- * text is either already fetched or never coming (pre-2003 bills have no
- * machine-readable text), and ~12.5k of them rotating through the hourly
- * queue was most of this cron's work for nothing.
+ * Bills from a Congress that ended more than ENDED_CONGRESS_DAYS ago ride a slow
+ * lane: after their first attempt they only come back around every
+ * ENDED_CONGRESS_TEXT_RETRY_DAYS. Their text is either already fetched or never
+ * coming (pre-2003 bills have no machine-readable text), and ~12.5k of them
+ * rotating through the hourly queue was most of this cron's work for nothing.
  */
 
 export const maxDuration = 60;
@@ -85,11 +92,11 @@ export async function GET(request: Request) {
     ...(tiers ? { momentumTier: { in: tiers } } : {}),
     fullText: null,
     textVersions: { none: { fullText: { not: null } } },
-    // Current-Congress bills rotate hourly; an ended Congress's bills get
-    // their first attempt, then the slow lane (see the header comment).
+    // Bills we still follow rotate every run; older ones get their first
+    // attempt, then the slow lane (see the header comment).
     OR: [
       { congressNumber: null },
-      { congressNumber: { gte: getCurrentCongress() } },
+      { congressNumber: { gte: oldestFollowedCongress() } },
       { textFetchAttemptedAt: null },
       { textFetchAttemptedAt: { lt: endedCongressRetryCutoff } },
     ],
@@ -102,6 +109,8 @@ export async function GET(request: Request) {
   //
   // Bills Congress changed since we last read them share the batch. An
   // explicit ?tiers= asks for the missing-text backlog alone.
+  await startReadingRules(prisma);
+  await markWholeTexts(prisma);
   const changed = tiers
     ? []
     : await findChangedBills(prisma, Math.ceil(limit * CHANGED_BILL_SHARE));
@@ -155,6 +164,8 @@ export async function GET(request: Request) {
       };
     }
   });
+
+  await dateUndatedTexts(prisma);
 
   const processed = results.filter((r) => r.ok).length;
   const errors = results.filter((r) => !r.ok && r.error !== "timeout");
