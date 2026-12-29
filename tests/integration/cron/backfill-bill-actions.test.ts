@@ -1522,6 +1522,70 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     },
   );
 
+  it.each([
+    {
+      billId: "house_resolution-539-119",
+      latest:
+        "On motion to table Agreed to by the Yeas and Nays: 215 - 207, 2 Present (Roll no. 223).",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "house_resolution-598-119",
+      latest:
+        "Pursuant to the provisions of H. Res. 672, H. Res. 598 is laid on the table.",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "senate_joint_resolution-89-119",
+      latest:
+        "Indefinitely postponed by Senate by Unanimous Consent. (consideration: CR S8395)",
+      status: "fail_originating_senate",
+    },
+    {
+      billId: "senate_bill-9-119",
+      latest:
+        "Cloture on the motion to proceed to the measure not invoked in Senate by Yea-Nay Vote. 51 - 45. Record Vote Number: 100. (CR S1455-1456)",
+      status: "prov_kill_cloturefailed",
+    },
+  ])(
+    "evidence pass reads a bill its own chamber turned down long ago: $billId",
+    async ({ billId, latest, status }) => {
+      const [billType, number] = billId.split("-");
+      const bill = await seedBill({
+        billId,
+        billType,
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: latest,
+        latestActionDate: new Date("2025-03-03"),
+      });
+      const code = {
+        house_resolution: "hres",
+        senate_joint_resolution: "sjres",
+        senate_bill: "s",
+      }[billType];
+      const chamber = billType.startsWith("senate")
+        ? "Senate"
+        : "House floor actions";
+      server.use(
+        http.get(
+          `https://api.congress.gov/v3/bill/119/${code}/${number}/actions`,
+          () =>
+            HttpResponse.json({
+              actions: [action("2025-03-03", latest, chamber)],
+            }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe(status);
+    },
+  );
+
   it("evidence pass ignores a House committee letting go of a House bill", async () => {
     await seedBill({
       billId: "house_bill-33-118",

@@ -119,9 +119,21 @@ describe("GET /api/cron/ingest-health", () => {
     const cloture = (n: number) =>
       `Cloture on the motion to proceed to the measure not invoked in Senate by Yea-Nay Vote. 53 - 46. Record Vote Number: ${n}.`;
 
-    // Freshly stamped by refresh-metadata, so only the Senate check can fire.
+    // Freshly stamped by refresh-metadata, so that check can't fire.
     function seedVotedBill(overrides: Parameters<typeof seedBill>[0]) {
       return seedBill({ lastMetadataRefreshAt: new Date(), ...overrides });
+    }
+
+    /** As after backfill-bill-actions read the bill. */
+    function storeLatestAction(bill: Awaited<ReturnType<typeof seedBill>>) {
+      return getTestPrisma().billAction.create({
+        data: {
+          billId: bill.id,
+          actionDate: bill.latestActionDate!,
+          chamber: "Senate",
+          text: bill.latestActionText!,
+        },
+      });
     }
 
     async function storeRollCall(
@@ -159,10 +171,13 @@ describe("GET /api/cron/ingest-health", () => {
       const res = await invokeCron(GET);
       const body = await res.json();
       expect(body.healthy).toBe(false);
-      expect(body.breaches).toHaveLength(1);
-      expect(body.breaches[0].pipeline).toBe("fetch-votes-senate");
-      expect(body.breaches[0].detail).toContain("#253");
-      expect(body.breaches[0].detail).toContain("house_bill-7008-119");
+      // Nor have we read that the Senate blocked the bill: it says "introduced".
+      const [vote, unread] = body.breaches;
+      expect(body.breaches).toHaveLength(2);
+      expect(unread.pipeline).toBe("bill-actions");
+      expect(vote.pipeline).toBe("fetch-votes-senate");
+      expect(vote.detail).toContain("#253");
+      expect(vote.detail).toContain("house_bill-7008-119");
     });
 
     it("reads them from a bill's action history as well", async () => {
@@ -203,6 +218,7 @@ describe("GET /api/cron/ingest-health", () => {
         latestActionText: cloture(253),
         latestActionDate: utcDaysAgo(3),
       });
+      await storeLatestAction(bill);
       await storeRollCall(bill.id, "senate", 253, utcDaysAgo(3));
 
       const res = await invokeCron(GET);
@@ -218,6 +234,7 @@ describe("GET /api/cron/ingest-health", () => {
         latestActionText: cloture(251),
         latestActionDate: utcDaysAgo(5),
       });
+      await storeLatestAction(last);
       await storeRollCall(last.id, "senate", 251, utcDaysAgo(5));
       // An older vote that never made it in: past the lookback, so it's
       // backfill territory now, not a stall to page about all recess.
