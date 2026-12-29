@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { buildBillChatSystemPrompt, streamBillChatResponse } from "@/lib/ai";
 import { POST } from "@/app/api/ai/chat/route";
@@ -52,7 +52,17 @@ async function promptFor(billId: number, mentionedRepBioguideId?: string) {
 }
 
 beforeEach(async () => {
+  // A day the 119th Congress was sitting. These are its bills, and what the AI is
+  // told about them changes once it ends. The database needs real timers, so only
+  // the date is fixed.
+  vi.useFakeTimers({
+    now: new Date("2026-12-29T18:00:00Z"),
+    toFake: ["Date"],
+  });
   await getTestPrisma().profile.create({ data: { id: "visitor" } });
+});
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("what the AI is told about a bill", () => {
