@@ -236,9 +236,15 @@ export async function fetchRepresentativesFunction() {
       const seat = SITTING_CHAMBERS.find((s) => s === row.chamber);
       return seat && !inFile.has(row.bioguideId) ? [{ row, seat }] : [];
     });
+    // Some left before we kept these names. Everyone who has gone since late 2012
+    // has an official one in the file of former members, so one read settles it.
+    const unnamed = rows.some(
+      (row) => isFormerMember(row.chamber) && !row.officialName,
+    );
     // Whoever leaves goes first, so that no seat has two members. The file is
     // read before anything is written: if it can't be, nothing has changed.
-    const former = leaving.length > 0 ? await files.historical() : [];
+    const former =
+      leaving.length > 0 || unnamed ? await files.historical() : [];
     for (const { row, seat } of leaving) {
       const entry = former.find((l) => l.id?.bioguide === row.bioguideId);
       const end = entry && lastTerm(entry)?.end;
@@ -250,12 +256,13 @@ export async function fetchRepresentativesFunction() {
             // The stored date is when the term was due to end. If the file
             // can't give the real one, it's better to have none.
             termEnd: end ? new Date(end) : null,
+            // They may leave before a run has saved these.
+            ...(entry && otherNames(entry.name)),
           },
         }),
       );
     }
-    // Those who left before we kept these names get theirs now, while the file
-    // of former members is here.
+    // Then those who had left already.
     for (const { id, name } of former) {
       const row = rowByBioguide.get(id?.bioguide);
       if (!row || !isFormerMember(row.chamber)) continue;

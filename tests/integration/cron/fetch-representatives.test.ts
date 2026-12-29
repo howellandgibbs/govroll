@@ -263,38 +263,66 @@ describe("GET /api/cron/fetch-representatives", () => {
     expect(await (await invokeCron(GET)).json()).toMatchObject({ updated: 0 });
   });
 
-  it("names those who left before, once it reads the file of former members", async () => {
-    const past = {
-      bioguide: "S001150",
+  it("names those who left before we kept these names, in one read of the file", async () => {
+    const casey = legislator({
+      bioguide: "C001070",
       first: "Robert",
       last: "Casey",
       nickname: "Bob",
-      official: "Robert P. Casey Jr.",
+      official: "Robert P. Casey, Jr.",
       type: "sen",
       state: "PA",
       end: "2025-01-03",
-    } as const;
-    const casey = legislator(past);
+    });
     const before = await store(casey, {
       chamber: "former_senator",
       nickname: null,
       officialName: null,
     });
-    await store(LINDSEY_GRAHAM);
-    serveLegislators({
+    const downloads = serveLegislators({
       current: EVERYONE_ELSE,
       historical: [casey, LINDSEY_GRAHAM],
     });
 
-    // Graham leaves, so the file is read.
+    // Nobody leaves in this run.
     expect(await (await invokeCron(GET)).json()).toMatchObject({
       updated: 1,
-      retired: 1,
+      retired: 0,
     });
     expect(await stored(casey)).toEqual({
       ...before,
       nickname: "Bob",
-      officialName: "Robert P. Casey Jr.",
+      officialName: "Robert P. Casey, Jr.",
+    });
+
+    expect(await (await invokeCron(GET)).json()).toMatchObject({ updated: 0 });
+    expect(downloads).toEqual(["current", "historical", "current"]);
+  });
+
+  it("names somebody who leaves before a run has named them", async () => {
+    // As after a Jan 3, when the first roster we read is the new Congress's.
+    const gonzales = legislator({
+      bioguide: "G000594",
+      first: "Ernest",
+      last: "Gonzales",
+      nickname: "Tony",
+      official: "Tony Gonzales",
+      type: "rep",
+      state: "TX",
+      district: 23,
+      end: "2026-04-14",
+    });
+    await store(gonzales, { nickname: null, officialName: null });
+    serveLegislators({ current: EVERYONE_ELSE, historical: [gonzales] });
+
+    expect(await (await invokeCron(GET)).json()).toMatchObject({
+      updated: 0,
+      retired: 1,
+    });
+    expect(await stored(gonzales)).toMatchObject({
+      chamber: "former_representative",
+      nickname: "Tony",
+      officialName: "Tony Gonzales",
     });
   });
 
@@ -305,6 +333,7 @@ describe("GET /api/cron/fetch-representatives", () => {
       bioguide: "S001157",
       first: "David",
       last: "Scott",
+      official: "David Scott",
       type: "rep",
       state: "GA",
       district: 13,
@@ -317,6 +346,8 @@ describe("GET /api/cron/fetch-representatives", () => {
       lis: "S421",
       first: "James David",
       last: "Vance",
+      nickname: "J.D.",
+      official: "J.D. Vance",
       type: "sen",
       state: "OH",
       end: "2025-01-09",
