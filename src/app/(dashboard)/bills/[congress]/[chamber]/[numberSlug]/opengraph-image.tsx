@@ -10,8 +10,10 @@ export const alt = "Govroll bill share";
 export const size = { width: 1200, height: 630 };
 export const contentType = "image/png";
 
+// An exact version, because a new release can drop files: Archivo 6 has no
+// .woff, and with @latest every clean build failed (Dec 2026).
 const FONT_URL =
-  "https://cdn.jsdelivr.net/fontsource/fonts/archivo@latest/latin-800-normal.woff";
+  "https://cdn.jsdelivr.net/fontsource/fonts/archivo@5.3.1/latin-800-normal.woff";
 
 // Let Vercel's CDN keep the rendered card. ImageResponse otherwise sends
 // `max-age=0, must-revalidate`, so every link unfurl (Slack, X, iMessage) and
