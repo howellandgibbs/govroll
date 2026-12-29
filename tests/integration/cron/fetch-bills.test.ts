@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/fetch-bills/route";
 import { server } from "../msw-server";
@@ -110,6 +110,94 @@ describe("GET /api/cron/fetch-bills", () => {
     expect(stored?.link).toBe(
       "https://www.congress.gov/bill/119th-congress/house-bill/4242",
     );
+  });
+
+  it("reads changes oldest first, asking the way Congress.gov understands", async () => {
+    const searches: string[] = [];
+    server.use(
+      http.get("https://api.congress.gov/v3/bill", ({ request }) => {
+        searches.push(new URL(request.url).search);
+        return HttpResponse.json({ bills: [], pagination: { count: 0 } });
+      }),
+    );
+
+    await invokeCron(GET);
+    // With the plus sent as %2B, Congress.gov ignores the sort, rows change
+    // pages while we read them, and some are never seen.
+    expect(searches[0]).toContain("sort=updateDate+asc");
+  });
+
+  describe("when Congress.gov re-stamps its archive", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("reads this Congress's bills in full", async () => {
+      const now = new Date("2026-09-08T19:00:00Z");
+      vi.useFakeTimers({ toFake: ["Date"], now });
+      await getTestPrisma().ingestCursor.create({
+        data: { key: "fetch-bills", cursor: now },
+      });
+      const bill = {
+        congress: 119,
+        number: "1241",
+        type: "S",
+        originChamberCode: "S",
+        title: "Sanctioning Russia Act of 2025",
+        introducedDate: "2025-04-01",
+        updateDate: "2026-09-08",
+      };
+      let pages = 0;
+      server.use(
+        // As on Sep 8 2026: far more than a run can read, and what's first in
+        // line is from the 1970s.
+        http.get("https://api.congress.gov/v3/bill", () => {
+          pages++;
+          return HttpResponse.json({ bills: [], pagination: { count: 28719 } });
+        }),
+        http.get("https://api.congress.gov/v3/bill/119", () =>
+          HttpResponse.json({ bills: [bill], pagination: { count: 1 } }),
+        ),
+        http.get("https://api.congress.gov/v3/bill/119/s/1241", () =>
+          HttpResponse.json({ bill }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.ok).toBe(true);
+      expect(
+        await getTestPrisma().bill.findUnique({
+          where: { billId: "senate_bill-1241-119" },
+        }),
+      ).toMatchObject({ title: "Sanctioning Russia Act of 2025" });
+      // One request for each 6-hour window of the 48 hours it goes back.
+      expect(pages).toBe(8);
+    });
+  });
+
+  it("doesn't create a number set aside for a party's leaders", async () => {
+    const reserved = {
+      congress: 119,
+      number: "9",
+      type: "HR",
+      originChamberCode: "H",
+      title: "Reserved for the Speaker.",
+      introducedDate: "2025-01-03",
+      updateDate: "2025-01-14",
+      latestAction: null,
+    };
+    server.use(
+      http.get("https://api.congress.gov/v3/bill", () =>
+        HttpResponse.json({ bills: [reserved], pagination: { count: 1 } }),
+      ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/9", () =>
+        HttpResponse.json({ bill: reserved }),
+      ),
+    );
+
+    const res = await invokeCron(GET);
+    expect(res.status).toBe(200);
+    expect(await getTestPrisma().bill.count()).toBe(0);
   });
 
   it("updates an existing bill without stomping enriched metadata", async () => {

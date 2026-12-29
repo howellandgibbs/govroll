@@ -51,6 +51,11 @@ import { voteCastAt } from "@/lib/vote-time";
  *      did, which after a rewrite can be another bill's (H.R. 185 again, ten
  *      days later).
  *
+ *   6. A bill that isn't on the site at all. Every check above starts from the
+ *      bills we have, so none of them saw that 748 of the 119th Congress's were
+ *      missing (Dec 2026). backfill-missing-bills compares our numbers with
+ *      Congress.gov's lists; this checks that it has lately found none missing.
+ *
  * This module is pure so it can be unit-tested without a DB; the route gathers
  * the signals and does the alerting.
  */
@@ -670,6 +675,36 @@ export function evaluateBillContentLag(
     {
       pipeline: "bill-content",
       detail: `${stale.length} bill${one ? "" : "s"} may still show the title, summary or text from before ${one ? "its" : "their"} status changed, over ${CONTENT_LAG_HOURS}h after we learned it had: ${named.join(", ")} — backfill-bill-text isn't reaching ${one ? "it" : "them"}, or Congress.gov keeps failing for ${one ? "it" : "them"}`,
+    },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// The outcome: every bill Congress.gov lists is on the site.
+// ---------------------------------------------------------------------------
+
+/** Hours that bills may be missing. backfill-missing-bills runs every 6h and
+ *  imports what it finds, so this is eight tries. */
+export const MISSING_BILLS_LIMIT_HOURS = 48;
+
+/**
+ * One breach when it's been longer than that since backfill-missing-bills last
+ * found nothing missing. `completeAt` is when it did, or its first run if it
+ * never has; null means it hasn't run yet. `lastResponse` is what its latest run
+ * answered, which names some of the bills and says what went wrong.
+ */
+export function evaluateMissingBills(
+  now: Date,
+  completeAt: Date | null,
+  lastResponse: string | null,
+): HealthBreach[] {
+  if (!completeAt) return [];
+  const hours = (now.getTime() - completeAt.getTime()) / MS_PER_HOUR;
+  if (hours <= MISSING_BILLS_LIMIT_HOURS) return [];
+  return [
+    {
+      pipeline: "missing-bills",
+      detail: `for ${formatHours(hours)} no check has found every bill Congress.gov lists on the site (limit ${MISSING_BILLS_LIMIT_HOURS}h)${lastResponse ? `; backfill-missing-bills last answered ${oneLine(lastResponse, 400)}` : ""}`,
     },
   ];
 }

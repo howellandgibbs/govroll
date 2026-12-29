@@ -9,6 +9,9 @@ const BILL_TYPE_MAP: Record<string, string> = {
   senate_resolution: "sres",
 };
 
+/** Every type we store, as Congress.gov's addresses name it: "hr", "s", … */
+export const API_BILL_TYPES = Object.values(BILL_TYPE_MAP);
+
 const TYPE_FROM_API = new Map(
   Object.entries(BILL_TYPE_MAP).map(([ours, api]) => [api, ours]),
 );

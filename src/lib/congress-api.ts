@@ -272,11 +272,13 @@ export async function fetchBillActions(
   congress: number,
   apiBillType: string,
   billNumber: number,
+  signal?: AbortSignal,
 ): Promise<CongressAction[] | null> {
   try {
     const raw = await fetchAllPages<Record<string, unknown>>(
       `/bill/${congress}/${apiBillType}/${billNumber}/actions`,
       "actions",
+      signal,
     );
     if (raw === null) return null;
 
@@ -297,7 +299,7 @@ export async function fetchBillActions(
       return { actionDate, text, type, chamber };
     });
   } catch (error: unknown) {
-    if (isQuotaError(error)) throw error;
+    if (isQuotaError(error) || axios.isCancel(error)) throw error;
     console.error(
       "Failed to fetch bill actions:",
       error instanceof Error ? error.message : error,
@@ -721,17 +723,21 @@ export interface CongressListBill {
   updateDate: string;
   latestAction?: { actionDate?: string; text?: string };
   url?: string;
-  /** Only `fetchBillRecord` has it; the list omits it. */
+  // Only `fetchBillRecord` is sure to have these.
   introducedDate?: string;
+  sponsors?: { fullName?: string; bioguideId?: string }[];
+  cosponsors?: { count?: number };
+  policyArea?: { name?: string };
 }
 
 /**
- * Fetch every bill whose Congress.gov `updateDate` falls in `[from, to)`.
+ * Fetch every bill whose Congress.gov `updateDate` falls in `[from, to)`, or
+ * null, after one request, when that's more than MAX_PAGES can hold. Give
+ * `congress` to read only the bills of that one.
  *
  * Walks pagination with the same 250-row page size used elsewhere in this
- * file. Sorts ascending by updateDate so callers iterating windows resume
- * deterministically from a saved cursor. Caps at MAX_PAGES rows to avoid
- * runaway memory if Congress.gov ever returns a non-paginating response.
+ * file. Sorts ascending by updateDate, so rows stay on their page while the
+ * next one is fetched.
  *
  * The `updateDate` filter (rather than `introducedDate`) is deliberate:
  * Congress.gov surfaces a bill in this feed whenever ANY field changes —
@@ -741,25 +747,33 @@ export interface CongressListBill {
 export async function fetchCongressBillsByUpdate(params: {
   fromDateTime: string;
   toDateTime: string;
+  congress?: number;
   signal?: AbortSignal;
-}): Promise<CongressListBill[]> {
+}): Promise<CongressListBill[] | null> {
   const collected: CongressListBill[] = [];
   let offset = 0;
 
   for (let page = 0; page < MAX_PAGES; page++) {
     const res = await withRetry(() =>
-      congressApiClient.get("/bill", {
-        params: {
-          fromDateTime: params.fromDateTime,
-          toDateTime: params.toDateTime,
-          sort: "updateDate+asc",
-          limit: PAGE_LIMIT,
-          offset,
+      congressApiClient.get(
+        params.congress ? `/bill/${params.congress}` : "/bill",
+        {
+          params: {
+            fromDateTime: params.fromDateTime,
+            toDateTime: params.toDateTime,
+            // Congress.gov wants "updateDate+asc". That plus sign is an encoded
+            // space, so it's a space here: axios sends a real plus as %2B, and
+            // Congress.gov then ignores the sort without saying so.
+            sort: "updateDate asc",
+            limit: PAGE_LIMIT,
+            offset,
+          },
+          signal: params.signal,
         },
-        signal: params.signal,
-      }),
+      ),
     );
 
+    if (res.data?.pagination?.count > MAX_PAGES * PAGE_LIMIT) return null;
     const arr = res.data?.bills;
     if (!Array.isArray(arr)) break;
     collected.push(...(arr as CongressListBill[]));
@@ -771,6 +785,31 @@ export async function fetchCongressBillsByUpdate(params: {
   }
 
   return collected;
+}
+
+/**
+ * How many bills of a type Congress.gov lists for a Congress. They're numbered
+ * from 1, so its list has every number up to this one, apart from any it hasn't
+ * posted yet. A number only set aside ("Reserved for the Speaker.") counts too.
+ */
+export async function fetchBillCount(
+  congress: number,
+  apiBillType: string,
+  signal?: AbortSignal,
+): Promise<number> {
+  const res = await withRetry(() =>
+    congressApiClient.get(`/bill/${congress}/${apiBillType}`, {
+      params: { limit: 1 },
+      signal,
+    }),
+  );
+  const count: unknown = res.data?.pagination?.count;
+  if (typeof count !== "number") {
+    throw new Error(
+      `Congress.gov's ${apiBillType} list for the ${congress}th Congress has no count`,
+    );
+  }
+  return count;
 }
 
 /**
@@ -794,7 +833,13 @@ export async function fetchBillRecord(
         signal,
       }),
     );
-    return res.data?.bill ?? null;
+    const bill: Partial<CongressListBill> | undefined = res.data?.bill;
+    if (!bill) {
+      throw new Error(
+        `Congress.gov answered without a record for ${apiBillType} ${billNumber} (${congress}th)`,
+      );
+    }
+    return bill;
   } catch (error: unknown) {
     if (axios.isAxiosError(error) && error.response?.status === 404) {
       return null;
@@ -830,6 +875,19 @@ export async function fetchBillSponsorBioguideId(
   return typeof sponsorItem.bioguideId === "string"
     ? sponsorItem.bioguideId
     : null;
+}
+
+/** The Bill columns that a bill's own record (`fetchBillRecord`) fills in. */
+export function sponsorColumns(
+  record: Pick<CongressListBill, "sponsors" | "cosponsors" | "policyArea">,
+) {
+  const sponsor = record.sponsors?.[0];
+  return {
+    sponsor: sponsor?.fullName?.trim() || null,
+    sponsorBioguideId: sponsor?.bioguideId ?? null,
+    cosponsorCount: record.cosponsors?.count ?? 0,
+    policyArea: record.policyArea?.name ?? null,
+  };
 }
 
 /**
@@ -880,15 +938,6 @@ export async function fetchBillMetadata(
     const bill = billRes.data?.bill;
     if (!bill) return null;
 
-    const sponsorItem = Array.isArray(bill.sponsors) ? bill.sponsors[0] : null;
-    const sponsor = sponsorItem
-      ? `${sponsorItem.fullName ?? ""}`.trim() || null
-      : null;
-    const sponsorBioguideId =
-      sponsorItem && typeof sponsorItem.bioguideId === "string"
-        ? sponsorItem.bioguideId
-        : null;
-
     const safeCosponsorList = cosponsorList ?? [];
     let partySplit: string | null = null;
     if (safeCosponsorList.length > 0) {
@@ -904,12 +953,10 @@ export async function fetchBillMetadata(
     }
 
     return {
-      sponsor,
-      sponsorBioguideId,
+      ...sponsorColumns(bill),
       cosponsorCount:
         bill.cosponsors?.count ?? safeCosponsorList.length ?? null,
       cosponsorPartySplit: cosponsorList === null ? undefined : partySplit,
-      policyArea: bill.policyArea?.name ?? null,
       latestActionDate: bill.latestAction?.actionDate ?? null,
       latestActionText: bill.latestAction?.text ?? null,
       shortText: summary,

@@ -43,6 +43,7 @@ on:
           - backfill-bill-text
           - backfill-bill-actions
           - backfill-cosponsors
+          - backfill-missing-bills
           - fetch-bills
           - refresh-bill-metadata
           - evaluate-budget

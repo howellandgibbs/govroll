@@ -45,6 +45,14 @@ export function oldestFollowedCongress(now: Date = new Date()): number {
   return days !== null && days < ENDED_CONGRESS_DAYS ? current - 1 : current;
 }
 
+/** Every Congress we follow, newest first. */
+export function followedCongresses(now: Date = new Date()): number[] {
+  const current = getCurrentCongress(now);
+  return oldestFollowedCongress(now) < current
+    ? [current, current - 1]
+    : [current];
+}
+
 /** Texts stored before this came from a parser that dropped the words a bill
  *  puts into existing law: S. 254's ended at "is amended to read as follows:".
  *  The next read of a bill checks those it has against Congress.gov's, then
