@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getBillStage, momentumToShow } from "./bill-stage";
+import { getBillStage, momentumToShow, routeDots } from "./bill-stage";
 
 type Action = Parameters<typeof getBillStage>[1][number];
 type Version = Parameters<typeof getBillStage>[2][number];
@@ -632,5 +632,50 @@ describe("getBillStage — change summaries", () => {
       ["Passed House", "Added a sunset date."],
       ["Passed Senate (with changes)", "Dropped the sunset date."],
     ]);
+  });
+});
+
+describe("routeDots", () => {
+  const ENDED = new Date("2027-01-03T17:00:00Z");
+  const dots = (billType: string, status: string, endedOn: Date | null) =>
+    routeDots(billType, { status, endedOn })
+      .map((d) => ({ cleared: "x", current: "G", ahead: "o", dead: "." })[d])
+      .join("");
+
+  // x cleared, G gold, o ahead, . never reached
+  it.each([
+    ["house_bill", "introduced", "Gooooo", "x....."],
+    ["house_bill", "reported", "xGoooo", "xx...."],
+    ["house_bill", "pass_over_house", "xxGooo", "xxx..."],
+    ["senate_bill", "pass_over_senate", "xxGooo", "xxx..."],
+    ["house_bill", "pass_back_senate", "xxxGoo", "xxxx.."],
+    ["house_bill", "passed_bill", "xxxxGo", "xxxx.."],
+    ["house_concurrent_resolution", "pass_over_house", "xGo", "xx."],
+    ["senate_resolution", "introduced", "Go", "x."],
+  ])("%s, %s: %s, and %s once its Congress ends", (type, status, on, off) => {
+    expect(dots(type, status, null)).toBe(on);
+    expect(dots(type, status, ENDED)).toBe(off);
+  });
+
+  it.each([
+    ["house_bill", "enacted_signed", "xxxxxx"],
+    ["senate_bill", "enacted_tendayrule", "xxxxxx"],
+    ["house_bill", "enacted_veto_override", "xxxxxx"],
+    ["house_resolution", "passed_simpleres", "xx"],
+    ["senate_concurrent_resolution", "passed_concurrentres", "xxx"],
+  ])("clears every stop of a finished %s, %s", (type, status, all) => {
+    expect(dots(type, status, null)).toBe(all);
+  });
+
+  it.each([
+    ["house_bill", "fail_originating_house", "xx...."],
+    ["house_bill", "prov_kill_cloturefailed", "xxx..."],
+    ["house_bill", "prov_kill_veto", "xxxx.."],
+    ["house_resolution", "fail_originating_house", "x."],
+    // H.R. 6504: the Senate passed it with changes the House rejected.
+    ["house_bill", "prov_kill_pingpongfail", "xxxx.."],
+  ])("has no gold stop on a %s that ended as %s", (type, status, route) => {
+    expect(dots(type, status, null)).toBe(route);
+    expect(dots(type, status, ENDED)).toBe(route);
   });
 });

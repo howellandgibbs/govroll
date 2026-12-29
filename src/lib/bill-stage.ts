@@ -99,6 +99,38 @@ export function getBillStage(
   };
 }
 
+/** A stop on the route, where there's no room to name it. */
+export type RouteDot = "cleared" | "current" | "ahead" | "dead";
+
+/**
+ * A bill's fixed route as dots, for the image a shared link shows.
+ *
+ * Once a bill has stopped, nothing is current: the stops it made are cleared,
+ * and the ones it will never reach are dead.
+ */
+export function routeDots(
+  billType: string,
+  { status, endedOn }: Pick<BillStage, "status" | "endedOn">,
+): RouteDot[] {
+  const steps = getJourneySteps(billType, status);
+  const stopped = endedOn !== null || steps.some((s) => s.status === "failed");
+  return steps.map((step) => {
+    switch (step.status) {
+      case "completed":
+        return "cleared";
+      case "current":
+        if (!stopped) return "current";
+        // A bill left on the President's desk never got past that stop.
+        return awaitsPresident(status) ? "dead" : "cleared";
+      case "failed":
+        // Both chambers had passed it before one turned down the changes.
+        return status === "prov_kill_pingpongfail" ? "cleared" : "dead";
+      case "upcoming":
+        return stopped ? "dead" : "ahead";
+    }
+  });
+}
+
 /**
  * The momentum to show beside that, which decides the "Dead" label and the
  * banner under the title.
