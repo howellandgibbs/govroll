@@ -7,8 +7,8 @@ import type { Chamber } from "@/lib/congress-session/types";
  *
  * Returns every seeded recess window per chamber. The client inverts these
  * (a weekday not inside any window = a scheduled session day) to draw the
- * color-coded session bars — the same rule `nextInSessionDate()` uses for the
- * "Returns {date}" labels, so the grid and the live pill agree on the schedule.
+ * color-coded session bars — the same rule (lib/congress-session/schedule) that
+ * gives the "Returns {date}" labels, so the grid and the live pill agree.
  *
  * The data changes ~yearly (re-seeded when the next calendar is published), so
  * it's aggressively edge-cached and lazy-fetched only when the popover opens.

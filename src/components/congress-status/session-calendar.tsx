@@ -15,8 +15,8 @@ import {
 import type { RecessWindow } from "@/app/api/congress/calendar/route";
 
 /**
- * Month grid of the published floor schedule. Each weekday that isn't inside a
- * recess window draws a sapphire session bar per chamber — the lanes are
+ * Month grid of the published floor schedule. Each day a chamber is due to
+ * meet (isSessionDay) draws a sapphire session bar per chamber — the lanes are
  * positional (House above, Senate below; chamber never gets its own colour
  * channel) — and consecutive in-session days merge into one continuous bar,
  * reading like a legislative timeline.
@@ -125,11 +125,11 @@ export function SessionCalendar({
         </div>
       </div>
 
-      {/* The bars are the *published* schedule (every non-recess weekday is
-          drawn as a session day). A chamber's live status above is scraped
-          from the floor log and can differ on a given day — e.g. a quiet
-          Friday the schedule counts as a session day but no session is held.
-          Say so, so the two readings don't look like a bug. */}
+      {/* The bars are the *published* schedule (every weekday it doesn't list
+          as off is drawn as a session day). A chamber's live status above is
+          scraped from the floor log and can differ on a given day — e.g. a
+          quiet Friday the schedule counts as a session day but no session is
+          held. Say so, so the two readings don't look like a bug. */}
       <p className="text-muted-foreground/70 text-[10px] leading-snug">
         Planned floor schedule — a chamber&apos;s live status today may differ.
       </p>
@@ -255,8 +255,13 @@ function cellLabel(
 ): string {
   const date = `${WEEKDAY_FULL[cell.weekday]}, ${monthShort(cell.month)} ${cell.day}`;
   if (loading) return date;
-  if (cell.isWeekend) return `${date} · Weekend`;
-  const h = house.inSession ? "House in session" : "House out";
-  const s = senate.inSession ? "Senate in session" : "Senate out";
-  return `${date} · ${h} · ${s}`;
+  if (cell.isWeekend && !house.inSession && !senate.inSession) {
+    return `${date} · Weekend`;
+  }
+  return `${date} · ${laneLabel("House", house)} · ${laneLabel("Senate", senate)}`;
+}
+
+function laneLabel(chamber: string, { inSession }: SessionBar): string {
+  if (inSession === null) return `${chamber} schedule not published`;
+  return inSession ? `${chamber} in session` : `${chamber} out`;
 }

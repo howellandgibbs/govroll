@@ -299,8 +299,8 @@ describe("resolveOverall — pre_session", () => {
     // and Senate is scheduled to convene at 10am today. The pill should
     // surface the imminent Senate convene, not the distant House return —
     // and the next-transition label should be the convene time, not the
-    // contradictory "Returns Wed, Apr 29" that nextInSessionDate produced
-    // when this state was incorrectly modeled as `recess`.
+    // contradictory "Returns Wed, Apr 29" the pill showed when this state
+    // was incorrectly modeled as `recess`.
     const data = {
       chambers: {
         house: makePayload(
@@ -376,6 +376,10 @@ describe("resolveOverall — pre_session", () => {
 describe("labelFor", () => {
   it('returns "Adjourned" for adjourned_today (chamber is done for the day, not still in session)', () => {
     expect(labelFor("adjourned_today")).toBe("Adjourned");
+  });
+
+  it("doesn't say a vote is under way: the newest one we know of is half an hour old or more", () => {
+    expect(labelFor("voting")).toBe("Voting today");
   });
 
   it('returns "Opening soon" for pre_session', () => {

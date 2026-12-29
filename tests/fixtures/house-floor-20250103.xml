@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<legislative_activity>
+<legislative_header>CURRENT HOUSE FLOOR PROCEEDINGS</legislative_header>
+<legislative_day date="20250103" previous-legislative-day-convened="20241231T10:00:00">LEGISLATIVE DAY OF JANUARY  3, 2025 </legislative_day>
+<legislative_congress congress="119:118" session="2:1"> 119TH CONGRESS - FIRST SESSION </legislative_congress>
+<language>en-us</language>
+<copyright>Pursuant to Title 17 Section 105 of the United States Code, this file is not subject to copyright protection and is in the public domain.</copyright>
+<pubDate>Mon, 06 Jan 2025 14:03:55 EST</pubDate>
+<floor_actions>
+<legislative_day_finished next-legislative-day-convenes="20250106T12:00">Yes</legislative_day_finished>
+<floor_action act-id="H61000" update-date-time="20250103T20:09" unique-id="92">
+<action_time for-search="20250103T18:26:05">6:26:05 P.M. -</action_time>
+<action_description>
+The House adjourned pursuant to a previous special order. The next meeting is scheduled for 12:00 p.m. on January 6, 2025.
+</action_description>
+</floor_action>
+<floor_action act-id="H37100" update-date-time="20250104T02:37" unique-id="60">
+<action_time for-search="20250103T18:12:00">6:12:00 P.M. -</action_time>
+<action_item>H. Res. 5</action_item>
+<action_description>
+On agreeing to the resolution Agreed to by the Yeas and Nays: 215 - 209 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2025&amp;rollnumber=5">(Roll no. 5)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H36610" update-date-time="20250104T02:37" unique-id="58">
+<action_time for-search="20250103T18:06:14">6:06:14 P.M. -</action_time>
+<action_item>H. Res. 5</action_item>
+<action_description>
+On motion to commit with instructions Failed by the Yeas and Nays: 209 - 214 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2025&amp;rollnumber=4">(Roll no. 4)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H35000" update-date-time="20250104T02:37" unique-id="54">
+<action_time for-search="20250103T17:57:16">5:57:16 P.M. -</action_time>
+<action_item>H. Res. 5</action_item>
+<action_description>
+On ordering the previous question Agreed to by the Yeas and Nays: 216 - 210 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2025&amp;rollnumber=3">(Roll no. 3)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H2A300" update-date-time="20250103T16:39" unique-id="39">
+<action_time for-search="20250103T14:36:44">2:36:44 P.M. -</action_time>
+<action_description>
+Roll call 2 - Election of the Speaker. Mr. Johnson (LA) 218, Mr. Jeffries 215, and Mr. Emmer 1 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2025&amp;rollnumber=2">(Roll no. 2)</a>. Mr. Johnson (LA) was elected Speaker of the House.
+</action_description>
+</floor_action>
+<floor_action act-id="H2A200" update-date-time="20250103T14:47" unique-id="9">
+<action_time for-search="20250103T12:36:31">12:36:31 P.M. -</action_time>
+<action_description>
+Call by States Quorum responded: 433 present <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2025&amp;rollnumber=1">(Roll no. 1)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H20100" update-date-time="20250103T13:26" unique-id="4">
+<action_time for-search="20250103T12:00:00">12:00:00 P.M. -</action_time>
+<action_description>
+House convened, starting a new legislative day, pursuant to the 20th amendment to the Constitution, for the meeting of the One Hundred Nineteenth Congress of the United States.
+</action_description>
+</floor_action>
+<floor_action act-id="H61000" update-date-time="20250103T11:58" unique-id="51338">
+<action_time for-search="20250103T11:57:08">11:57:08 A.M. -</action_time>
+<action_description>
+The Speaker announced that the House do now adjourn Sine Die.
+</action_description>
+</floor_action>
+<floor_action act-id="H20100" update-date-time="20250103T11:58" unique-id="51337">
+<action_time for-search="20250103T11:56:41">11:56:41 A.M. -</action_time>
+<action_description>
+The House convened, returning from a recess continuing the legislative day of January 3.
+</action_description>
+</floor_action>
+<floor_action act-id="H61000" update-date-time="20250103T11:10" unique-id="51336">
+<action_time for-search="20250103T11:03:33">11:03:33 A.M. -</action_time>
+<action_description>
+The Speaker announced that the House do now recess. The next meeting is subject to the call of the Chair.
+</action_description>
+</floor_action>
+<floor_action act-id="H20100" update-date-time="20250103T11:00" unique-id="51304">
+<action_time for-search="20250103T11:00:00">11:00:00 A.M. -</action_time>
+<action_description>
+The House convened, starting a new legislative day.
+</action_description>
+</floor_action>
+</floor_actions>
+</legislative_activity>

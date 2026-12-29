@@ -74,7 +74,9 @@ export function CongressStatus() {
   const resolved = resolveOverall(query.data);
   const label = labelFor(resolved.status);
   const chamberHint = chamberHintFor(resolved);
-  const pillNextTransition = resolved.nextTransitionLabel;
+  // "Next recess Jan 15 — Martin Luther King Jr. Day District Work Period" is
+  // wider than the bar has room for. The popover gives the name.
+  const pillNextTransition = resolved.nextTransitionLabel?.split(" — ")[0];
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -233,13 +235,9 @@ function ChamberRow({
             )}
           </span>
         </div>
-        {detail && (
-          <p className="text-muted-foreground truncate text-xs">{detail}</p>
-        )}
+        {detail && <p className="text-muted-foreground text-xs">{detail}</p>}
         {nextLabel && (
-          <p className="text-muted-foreground/80 truncate text-[11px]">
-            {nextLabel}
-          </p>
+          <p className="text-muted-foreground/80 text-[11px]">{nextLabel}</p>
         )}
       </div>
     </li>
