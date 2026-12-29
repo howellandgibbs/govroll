@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getBillStage, momentumToShow } from "./bill-stage";
+import { getBillStage, momentumToShow, routeDots } from "./bill-stage";
 
 type Action = Parameters<typeof getBillStage>[1][number];
 type Version = Parameters<typeof getBillStage>[2][number];
@@ -632,5 +632,95 @@ describe("getBillStage — change summaries", () => {
       ["Passed House", "Added a sunset date."],
       ["Passed Senate (with changes)", "Dropped the sunset date."],
     ]);
+  });
+});
+
+describe("routeDots", () => {
+  // x cleared, G gold, o ahead, . never reached
+  const draw = (billType: string, s: Parameters<typeof routeDots>[1]) =>
+    routeDots(billType, s)
+      .map((d) => ({ cleared: "x", current: "G", ahead: "o", dead: "." })[d])
+      .join("");
+
+  const ENDED = new Date("2027-01-03T17:00:00Z");
+  const steps = stage(
+    "house_bill",
+    "introduced",
+    rows([["2026-03-03", "IntroReferral", "Introduced in House"]]),
+  ).steps;
+  const dots = (billType: string, status: string, endedOn: Date | null) =>
+    draw(billType, { status, steps, endedOn });
+
+  it.each([
+    ["house_bill", "introduced", "Gooooo", "x....."],
+    ["house_bill", "reported", "xGoooo", "xx...."],
+    ["house_bill", "pass_over_house", "xxGooo", "xxx..."],
+    ["senate_bill", "pass_over_senate", "xxGooo", "xxx..."],
+    ["house_bill", "pass_back_senate", "xxxGoo", "xxxx.."],
+    ["house_bill", "passed_bill", "xxxxGo", "xxxx.."],
+    ["house_concurrent_resolution", "pass_over_house", "xGo", "xx."],
+    // Both chambers voted, but never for the same version.
+    ["house_concurrent_resolution", "pass_back_senate", "xxG", "xx."],
+    ["senate_resolution", "introduced", "Go", "x."],
+  ])("%s, %s: %s, and %s once its Congress ends", (type, status, on, off) => {
+    expect(dots(type, status, null)).toBe(on);
+    expect(dots(type, status, ENDED)).toBe(off);
+  });
+
+  it.each([
+    ["house_bill", "enacted_signed", "xxxxxx"],
+    ["senate_bill", "enacted_tendayrule", "xxxxxx"],
+    ["house_bill", "enacted_veto_override", "xxxxxx"],
+    ["house_resolution", "passed_simpleres", "xx"],
+    ["senate_concurrent_resolution", "passed_concurrentres", "xxx"],
+  ])("clears every stop of a finished %s, %s", (type, status, all) => {
+    expect(dots(type, status, null)).toBe(all);
+  });
+
+  it.each([
+    ["house_bill", "fail_originating_house", "xx...."],
+    ["house_bill", "prov_kill_cloturefailed", "xxx..."],
+    ["house_bill", "prov_kill_veto", "xxxx.."],
+    ["house_resolution", "fail_originating_house", "x."],
+    // H.R. 6504: the Senate passed it with changes the House rejected.
+    ["house_bill", "prov_kill_pingpongfail", "xxxx.."],
+    ["house_concurrent_resolution", "prov_kill_pingpongfail", "xx."],
+  ])("has no gold stop on a %s that ended as %s", (type, status, route) => {
+    expect(dots(type, status, null)).toBe(route);
+    expect(dots(type, status, ENDED)).toBe(route);
+  });
+
+  it("counts a committee's report, which the stored status leaves out", () => {
+    // S. 5718, stored as introduced.
+    const reported = rows([
+      [
+        "2026-11-20",
+        "Committee",
+        "Committee on Commerce, Science, and Transportation. Reported by Senator Cruz with an amendment in the nature of a substitute. Without written report.",
+        "Senate",
+      ],
+      [
+        "2026-11-12",
+        "IntroReferral",
+        "Read twice and referred to the Committee on Commerce, Science, and Transportation.",
+        "Senate",
+      ],
+      ["2026-11-12", "IntroReferral", "Introduced in Senate"],
+    ]);
+    const on = (day: string) =>
+      draw(
+        "senate_bill",
+        stage("senate_bill", "introduced", reported, { now: new Date(day) }),
+      );
+    expect(on("2026-12-29T18:00:00Z")).toBe("xGoooo");
+    expect(on("2027-01-04T18:00:00Z")).toBe("xx....");
+  });
+
+  it("has none for an older bill whose log we don't have", () => {
+    // H.R. 767 of the 110th: stored as introduced, though the House passed it.
+    const older = stage("house_bill", "introduced", [], { congress: 110 });
+    expect(routeDots("house_bill", older)).toEqual([]);
+    const law = stage("house_bill", "enacted_signed", [], { congress: 110 });
+    expect(draw("house_bill", law)).toBe("xxxxxx");
   });
 });

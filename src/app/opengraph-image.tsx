@@ -11,8 +11,10 @@ const INK = "#14161C";
 const SAPPHIRE = "#4164FF";
 const GOLD = "#FFB62E";
 
+// An exact version, because a new release can drop files: Archivo 6 has no
+// .woff, and with @latest every clean build failed (Dec 2026).
 const FONT_URL =
-  "https://cdn.jsdelivr.net/fontsource/fonts/archivo@latest/latin-800-normal.woff";
+  "https://cdn.jsdelivr.net/fontsource/fonts/archivo@5.3.1/latin-800-normal.woff";
 
 /** The brand node — a gold dot ringed in sapphire, "you are here". */
 function Node({ size: s = 72 }: { size?: number }) {

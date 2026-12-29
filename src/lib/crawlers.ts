@@ -37,6 +37,7 @@ export const AI_TRAINING_CRAWLERS = [
   // to their agents' knowledge bases) stays allowed. ~5.6k reader-page
   // requests in 5h on 2026-11-08, from rotating proxy IPs.
   "ElevenlabsCrawler",
+  "MirendilBot", // Mirendil Research, pages for pretraining; obeys robots.txt
 ];
 
 /**
