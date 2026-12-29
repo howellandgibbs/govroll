@@ -1,6 +1,7 @@
 /**
  * Maps CRS (Congressional Research Service) policy areas to user-friendly
- * topic labels for the bills listing page.
+ * topic labels for the bills listing page. Every area has to be under a topic,
+ * or no filter finds its bills.
  */
 
 export interface TopicInfo {
@@ -120,6 +121,36 @@ export const TOPICS: TopicInfo[] = [
     policyAreas: ["Commerce"],
     line: null,
   },
+  {
+    label: "Native Americans",
+    policyAreas: ["Native Americans"],
+    line: null,
+  },
+  {
+    label: "Emergencies",
+    policyAreas: ["Emergency Management"],
+    line: null,
+  },
+  {
+    label: "Animals",
+    policyAreas: ["Animals"],
+    line: null,
+  },
+  {
+    label: "Culture & History",
+    policyAreas: ["Arts, Culture, Religion", "Social Sciences and History"],
+    line: null,
+  },
+  {
+    label: "Sports & Recreation",
+    policyAreas: ["Sports and Recreation"],
+    line: null,
+  },
+  {
+    label: "Private Bills",
+    policyAreas: ["Private Legislation"],
+    line: null,
+  },
 ];
 
 /** Reverse lookup: CRS policyArea string -> TopicInfo */
@@ -128,6 +159,17 @@ for (const topic of TOPICS) {
   for (const area of topic.policyAreas) {
     policyAreaToTopic.set(area, topic);
   }
+}
+
+/**
+ * The policy areas in a list of them joined with commas, which is how
+ * /api/bills is sent them. Some have commas of their own ("Science,
+ * Technology, Communications"), so a list can't be split at those.
+ */
+export function parsePolicyAreas(joined: string): string[] {
+  return [...policyAreaToTopic.keys()].filter((area) =>
+    `,${joined},`.includes(`,${area},`),
+  );
 }
 
 /** Get the user-friendly topic for a CRS policyArea, or null if unmapped */

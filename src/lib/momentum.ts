@@ -28,6 +28,10 @@ export type MomentumTier =
   | "ADVANCING"
   | "ENACTED";
 
+/** Bills that are moving or have become law: what /bills lists unless asked for
+ *  others. */
+export const LIVE_TIERS: MomentumTier[] = ["ACTIVE", "ADVANCING", "ENACTED"];
+
 export type DeathReason =
   | "CONGRESS_ENDED"
   | "FAILED_VOTE"

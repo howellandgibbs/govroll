@@ -367,6 +367,29 @@ describe("bill browsing", () => {
     expect(names(result)).toEqual(["Wetlands Act"]);
   });
 
+  it("finds bills in areas with commas in their names", async () => {
+    await seedNamedBill({
+      name: "Rural Broadband Act",
+      tier: "ACTIVE",
+      policyArea: "Science, Technology, Communications",
+    });
+    await seedNamedBill({
+      name: "Voting Access Act",
+      tier: "ACTIVE",
+      policyArea: "Civil Rights and Liberties, Minority Issues",
+    });
+    const technology = { ...DEFAULT_BILLS_FILTERS, topic: "Technology" };
+    expect(names(await pageSearch(technology))).toEqual([
+      "Rural Broadband Act",
+    ]);
+    expect(
+      names(await pageSearch({ ...technology, search: "broadband" })),
+    ).toEqual(["Rural Broadband Act"]);
+    expect(names(await bills("", { topic: "Civil Rights" }))).toEqual([
+      "Voting Access Act",
+    ]);
+  });
+
   it("reports hidden inactive bills even when no live bill matches", async () => {
     await seedNamedBill({
       name: "Old Wetlands Act",

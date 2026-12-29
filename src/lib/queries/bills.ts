@@ -4,14 +4,14 @@ import { Prisma } from "@/generated/prisma/client";
 import { statusMapping } from "@/lib/status-mapping";
 import { type BillCitation } from "@/lib/parse-bill-citation";
 import { classifySearch } from "@/lib/bill-search";
-import { getCurrentCongress } from "@/lib/momentum";
+import { parsePolicyAreas } from "@/lib/topic-mapping";
+import { getCurrentCongress, LIVE_TIERS } from "@/lib/momentum";
 import type {
   BillSearchGroup,
   BillSummary,
   ParsedCitationSummary,
 } from "@/types";
 
-const LIVE_TIERS = ["ACTIVE", "ADVANCING", "ENACTED"];
 const GRAVEYARD_TIERS = ["DEAD"];
 
 export type BillsSortBy = "relevant" | "latest" | "newest";
@@ -26,7 +26,7 @@ export interface BillsQueryInput {
   momentum: BillsMomentum;
   sortBy: BillsSortBy;
   search: string;
-  /** Comma-separated policy areas. */
+  /** Policy areas joined with commas: see parsePolicyAreas(). */
   topic: string;
 }
 
@@ -167,11 +167,9 @@ function buildFilterFragments(input: BillsQueryInput): Prisma.Sql[] {
     fragments.push(Prisma.sql`b."currentStatus" IN (${Prisma.join(values)})`);
   }
 
-  if (topic) {
-    const topics = topic.split(",").filter(Boolean);
-    if (topics.length > 0) {
-      fragments.push(Prisma.sql`b."policyArea" IN (${Prisma.join(topics)})`);
-    }
+  const policyAreas = parsePolicyAreas(topic);
+  if (policyAreas.length > 0) {
+    fragments.push(Prisma.sql`b."policyArea" IN (${Prisma.join(policyAreas)})`);
   }
 
   return fragments;
@@ -431,8 +429,9 @@ async function listBillsPage(
     filters.momentumTier = { in: GRAVEYARD_TIERS };
   }
 
-  if (topic) {
-    filters.policyArea = { in: topic.split(",") };
+  const policyAreas = parsePolicyAreas(topic);
+  if (policyAreas.length > 0) {
+    filters.policyArea = { in: policyAreas };
   }
 
   // id last on every order: OFFSET pagination needs a total order, or

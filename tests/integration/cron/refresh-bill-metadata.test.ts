@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { delay, http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/refresh-bill-metadata/route";
 import { refreshBillMetadataFunction } from "@/scripts/refresh-bill-metadata";
@@ -213,6 +213,81 @@ describe("GET /api/cron/refresh-bill-metadata", () => {
     expect(already?.lastMetadataRefreshAt?.toISOString()).toBe(
       "2026-06-10T00:00:00.000Z",
     );
+  });
+
+  describe("live bills without a topic", () => {
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
+    // Lacks only a topic.
+    const live = {
+      momentumTier: "ACTIVE",
+      sponsor: "Rep. X [D-CA-1]",
+      sponsorBioguideId: "X000001",
+      shortText: "A summary.",
+    };
+
+    beforeEach(() => {
+      server.use(
+        http.get("https://api.congress.gov/v3/bill/119/hr/:n", () =>
+          HttpResponse.json({
+            bill: {
+              title: "Title",
+              sponsors: [{ fullName: "Sponsor", bioguideId: "S000001" }],
+              policyArea: { name: "Taxation" },
+              latestAction: { actionDate: "2026-04-10", text: "Referred." },
+              cosponsors: { count: 0 },
+            },
+          }),
+        ),
+      );
+    });
+
+    /** The numbers of the bills that have a topic now. */
+    async function withTopic() {
+      const bills = await getTestPrisma().bill.findMany({
+        where: { policyArea: "Taxation" },
+        orderBy: { id: "asc" },
+      });
+      return bills.map((b) => Number(b.billId.split("-")[1]));
+    }
+
+    it("reads them ahead of the queue, but each at most once a week", async () => {
+      await seedBill({
+        ...live,
+        billId: "house_bill-70-119",
+        lastMetadataRefreshAt: daysAgo(2),
+      });
+      await seedBill({
+        ...live,
+        billId: "house_bill-71-119",
+        lastMetadataRefreshAt: daysAgo(8),
+      });
+      await seedBill({ billId: "house_bill-72-119" });
+
+      await refreshBillMetadataFunction(1);
+      expect(await withTopic()).toEqual([71]);
+      await refreshBillMetadataFunction(1);
+      expect(await withTopic()).toEqual([71, 72]);
+    });
+
+    it("leaves the queue its share of the batch", async () => {
+      for (const n of [80, 81, 82, 83, 84]) {
+        await seedBill({
+          ...live,
+          billId: `house_bill-${n}-119`,
+          lastMetadataRefreshAt: daysAgo(8),
+        });
+      }
+      for (const n of [90, 91, 92, 93, 94]) {
+        await seedBill({
+          billId: `house_bill-${n}-119`,
+          lastMetadataRefreshAt: daysAgo(200),
+        });
+      }
+      await refreshBillMetadataFunction(5);
+      const read = await withTopic();
+      expect(read.filter((n) => n < 90)).toHaveLength(3);
+      expect(read).toHaveLength(5);
+    });
   });
 
   describe("stopping a batch early", () => {
