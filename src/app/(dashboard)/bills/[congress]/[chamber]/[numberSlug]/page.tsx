@@ -1,7 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { notFound, permanentRedirect } from "next/navigation";
-import dayjs from "dayjs";
-import { getBillTypeInfo } from "@/lib/bill-helpers";
+import { formatJourneyDate, getBillTypeInfo } from "@/lib/bill-helpers";
 import { getBillStage, momentumToShow } from "@/lib/bill-stage";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { BillHero } from "@/components/bills/bill-hero";
@@ -90,6 +89,46 @@ export async function generateMetadata({ params }: { params: RouteParams }) {
   };
 }
 
+/**
+ * The member who introduced a bill, for their photo and a link to their page.
+ * Null when they have no page here, as with most earlier Congresses' sponsors.
+ */
+async function findSponsor(bill: {
+  sponsor: string | null;
+  sponsorBioguideId: string | null;
+}) {
+  const select = {
+    bioguideId: true,
+    slug: true,
+    firstName: true,
+    lastName: true,
+    nickname: true,
+    officialName: true,
+  } as const;
+  if (bill.sponsorBioguideId) {
+    return prisma.representative.findUnique({
+      where: { bioguideId: bill.sponsorBioguideId },
+      select,
+    });
+  }
+  // Without the id, go by the name in "Rep. Arrington, Jodey C. [R-TX-19]".
+  const sponsor = parseSponsorString(bill.sponsor);
+  if (!sponsor) return null;
+  const first = {
+    startsWith: sponsor.firstName,
+    mode: "insensitive",
+  } as const;
+  return prisma.representative.findFirst({
+    where: {
+      lastName: sponsor.lastName,
+      state: sponsor.state,
+      party: { in: partyCodeToNames(sponsor.party) },
+      OR: [{ firstName: first }, { nickname: first }, { officialName: first }],
+    },
+    select,
+  });
+}
+
 const AMENDMENT_PREFIX = /^to\s+amend\b/i;
 
 /**
@@ -176,6 +215,7 @@ export default async function BillDetailPage({
         introducedDate: true,
         shortText: true,
         sponsor: true,
+        sponsorBioguideId: true,
         cosponsorCount: true,
         cosponsorPartySplit: true,
         policyArea: true,
@@ -225,6 +265,8 @@ export default async function BillDetailPage({
             slug: true,
             firstName: true,
             lastName: true,
+            nickname: true,
+            officialName: true,
             state: true,
             party: true,
           },
@@ -257,31 +299,8 @@ export default async function BillDetailPage({
     textFetchAttemptedAt: bill.textFetchAttemptedAt,
   });
 
-  // Resolve the sponsor to a Representative row so the card can show a
-  // real photo + link to the rep's profile. Best-effort — we fall back
-  // to a photoless card if the join fails (prior-Congress sponsor, data
-  // drift, etc.). Keyed on lastName + state, then narrowed by firstName
-  // + party. No `sponsorBioguideId` column yet; this is the v1 parser.
   const parsedSponsor = parseSponsorString(bill.sponsor);
-  const sponsorRep = parsedSponsor
-    ? await prisma.representative.findFirst({
-        where: {
-          lastName: parsedSponsor.lastName,
-          state: parsedSponsor.state,
-          party: { in: partyCodeToNames(parsedSponsor.party) },
-          firstName: {
-            startsWith: parsedSponsor.firstName,
-            mode: "insensitive",
-          },
-        },
-        select: {
-          bioguideId: true,
-          slug: true,
-          firstName: true,
-          lastName: true,
-        },
-      })
-    : null;
+  const sponsorRep = await findSponsor(bill);
 
   const typeInfo = getBillTypeInfo(bill.billType);
   const stage = getBillStage(bill, actions, textVersions);
@@ -343,10 +362,13 @@ export default async function BillDetailPage({
             ? billReadHref({ billId: bill.billId, title: bill.title })
             : null
         }
-        introducedDate={dayjs(bill.introducedDate).format("MMM D, YYYY")}
+        introducedDate={formatJourneyDate(
+          bill.introducedDate.toISOString(),
+          "long",
+        )}
         lastActionDate={
-          bill.currentStatusDate && bill.currentStatus !== "introduced"
-            ? dayjs(bill.currentStatusDate).format("MMM D, YYYY")
+          bill.latestActionDate && bill.currentStatus !== "introduced"
+            ? formatJourneyDate(bill.latestActionDate.toISOString(), "long")
             : null
         }
         typeLabel={typeInfo.label}
