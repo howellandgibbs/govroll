@@ -63,7 +63,7 @@ export function AlignmentScore({
                 Alignment Score
               </p>
               <p className="text-ink mb-1 text-xl font-bold">
-                {`How well does ${repName} represent you?`}
+                {`How do your votes compare with ${repName}'s?`}
               </p>
               <p className="text-ink-muted mb-4 max-w-sm text-base">
                 Sign in and vote on bills to see a personalized alignment score

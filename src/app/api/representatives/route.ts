@@ -1,15 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getRepresentativesByAddress } from "@/lib/civic-api";
-import {
-  summarizeChamberPassage,
-  type ChamberPassage,
-} from "@/lib/passage-summary";
+import { summarizeChamberPassage } from "@/lib/passage-summary";
+import { vacantSeats } from "@/lib/representative-utils";
 import {
   assertIpRateLimit,
   getClientIp,
   RateLimitError,
 } from "@/lib/rate-limit";
+import {
+  findRollCallResult,
+  readRollCallResults,
+} from "@/lib/roll-call-result";
+import { isPassageCategory } from "@/lib/votes";
 
 /** Per-IP ceiling on address lookups per hour. Matches the by-address route —
  *  each distinct address is a fresh billed geocode (repeats hit the in-process
@@ -62,15 +65,24 @@ export async function POST(request: NextRequest) {
 
     const bill = await prisma.bill.findUnique({
       where: { id: parseInt(billId) },
-      // Only billType, currentStatus, sponsorBioguideId are read from this
-      // row — skip fullText and other large columns so this endpoint
+      // Skip fullText and other large columns so this endpoint
       // doesn't ship megabytes per request.
       select: {
         id: true,
         billType: true,
         currentStatus: true,
+        congressNumber: true,
+        latestActionDate: true,
         sponsorBioguideId: true,
         introducedDate: true,
+        actions: {
+          select: {
+            actionDate: true,
+            chamber: true,
+            text: true,
+            actionType: true,
+          },
+        },
       },
     });
 
@@ -83,45 +95,28 @@ export async function POST(request: NextRequest) {
     // recorded individual names on final disposition — a motion to
     // suspend or recommit gets a recorded vote even when the bill
     // itself passes by voice afterward.
-    const rollCallsByChamberAndCategory =
-      await prisma.representativeVote.groupBy({
-        by: ["chamber", "category"],
-        where: { billId: parseInt(billId) },
-        _count: { rollCallNumber: true },
-      });
-
-    const passageCategorySet = new Set([
-      "passage",
-      "passage_suspension",
-      "veto_override",
-    ]);
+    const rollCalls = await prisma.representativeVote.groupBy({
+      by: ["chamber", "category", "rollCallNumber"],
+      where: { billId: bill.id },
+    });
     const rollCallCounts = {
       house: { passage: 0, procedural: 0 },
       senate: { passage: 0, procedural: 0 },
     };
-    for (const row of rollCallsByChamberAndCategory) {
-      const chamberKey = (row.chamber || "").toLowerCase() as
-        | "house"
-        | "senate"
-        | "";
-      if (chamberKey !== "house" && chamberKey !== "senate") continue;
-      const bucket = passageCategorySet.has(row.category || "")
-        ? "passage"
-        : "procedural";
-      rollCallCounts[chamberKey][bucket] += row._count.rollCallNumber;
+    for (const { chamber, category } of rollCalls) {
+      if (chamber !== "house" && chamber !== "senate") continue;
+      const bucket = isPassageCategory(category) ? "passage" : "procedural";
+      rollCallCounts[chamber][bucket]++;
     }
 
-    const chamberPassage: ChamberPassage[] = summarizeChamberPassage(
-      { billType: bill.billType, currentStatus: bill.currentStatus },
+    const chamberPassage = summarizeChamberPassage(
+      bill,
+      bill.actions,
       rollCallCounts,
     );
-
-    // Derived legacy chamber filter used below when matching reps
-    const relevantChambers: string[] = [];
-    if (chamberPassage.some((c) => c.chamber === "house"))
-      relevantChambers.push("representative");
-    if (chamberPassage.some((c) => c.chamber === "senate"))
-      relevantChambers.push("senator");
+    const relevantSeats = chamberPassage.map((c) =>
+      c.chamber === "house" ? "representative" : "senator",
+    );
 
     // `officials` are already full Representative rows loaded in
     // getRepresentativesByAddress — re-fetching them here would be a
@@ -133,14 +128,12 @@ export async function POST(request: NextRequest) {
       .map((o: any) => o.id)
       .filter((id: unknown): id is number => typeof id === "number" && id > 0);
 
-    const billIdInt = parseInt(billId);
-
     const [allVotesForBill, cosponsorRows] =
       repIds.length > 0
         ? await Promise.all([
             prisma.representativeVote.findMany({
               where: {
-                billId: billIdInt,
+                billId: bill.id,
                 representativeId: { in: repIds },
               },
               orderBy: { votedAt: "desc" },
@@ -155,7 +148,7 @@ export async function POST(request: NextRequest) {
             }),
             prisma.billCosponsor.findMany({
               where: {
-                billId: billIdInt,
+                billId: bill.id,
                 representativeId: { in: repIds },
               },
               select: {
@@ -179,50 +172,20 @@ export async function POST(request: NextRequest) {
       cosponsorRows.map((c) => [c.representativeId, c] as const),
     );
 
-    const passageCategories = new Set([
-      "passage",
-      "passage_suspension",
-      "veto_override",
-    ]);
-    const amendmentCategories = new Set([
-      "amendment",
-      "procedural",
-      "cloture",
-      "nomination",
-    ]);
+    // The category files a motion to table or refer as a procedural vote. The
+    // action log says which it was.
+    const officialResults = readRollCallResults(bill.actions);
+    const motionOf = (v: VoteRow) =>
+      findRollCallResult(officialResults, v)?.motion ?? null;
 
     const repsWithVotes = officials.map((official: any) => {
       const allVotes = votesByRep.get(official.id) ?? [];
       const cosponsorRow = cosponsorByRep.get(official.id) ?? null;
 
-      // Pick the best vote: passage categories first, then
-      // uncategorized (likely passage with missing metadata),
-      // then anything else (amendments, procedural) as last resort
-      const passageVotes = allVotes.filter(
-        (v) => v.category && passageCategories.has(v.category),
-      );
-      const uncategorizedVotes = allVotes.filter((v) => !v.category);
-      const otherVotes = allVotes.filter(
-        (v) =>
-          v.category &&
-          !passageCategories.has(v.category) &&
-          !amendmentCategories.has(v.category),
-      );
-      const amendmentVotes = allVotes.filter(
-        (v) => v.category && amendmentCategories.has(v.category),
-      );
-
-      // Prioritized: passage > uncategorized > other > amendment
-      const votes =
-        passageVotes.length > 0
-          ? passageVotes
-          : uncategorizedVotes.length > 0
-            ? uncategorizedVotes
-            : otherVotes.length > 0
-              ? otherVotes
-              : amendmentVotes;
-
-      const latestVote = votes[0];
+      // The latest vote on passage. Without one, the latest of any kind, which
+      // the panel labels with what it was on.
+      const latestVote =
+        allVotes.find((v) => isPassageCategory(v.category)) ?? allVotes[0];
 
       return {
         bioguideId: official.bioguideId,
@@ -240,6 +203,8 @@ export async function POST(request: NextRequest) {
         name: official.name,
         vote: latestVote?.vote || "No vote recorded",
         voteCategory: latestVote?.category || null,
+        voteMotion: latestVote ? motionOf(latestVote) : null,
+        voteChamber: latestVote?.chamber ?? null,
         voteDate: latestVote?.votedAt?.toISOString() || null,
         voteHistory:
           allVotes.length > 1
@@ -248,6 +213,8 @@ export async function POST(request: NextRequest) {
                 rollCallNumber: v.rollCallNumber,
                 chamber: v.chamber,
                 votedAt: v.votedAt?.toISOString() || null,
+                category: v.category,
+                motion: motionOf(v),
               }))
             : null,
         cosponsorship: cosponsorRow
@@ -262,11 +229,15 @@ export async function POST(request: NextRequest) {
     /* eslint-enable @typescript-eslint/no-explicit-any */
 
     const filteredReps = repsWithVotes.filter((rep) =>
-      relevantChambers.includes(rep.chamber),
+      relevantSeats.includes(rep.chamber),
+    );
+    const vacancies = vacantSeats(data.state, data.district, officials).filter(
+      (seat) => relevantSeats.includes(seat.chamber),
     );
 
     return NextResponse.json({
       representatives: filteredReps,
+      vacancies,
       chamberPassage,
       sponsorBioguideId: bill.sponsorBioguideId,
       introducedDate: bill.introducedDate?.toISOString() ?? null,

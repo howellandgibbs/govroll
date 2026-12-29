@@ -5,6 +5,8 @@ import {
   isAbsentVote,
   normalizeRepVote,
   repAlignsWithUser,
+  voteCategoryLabel,
+  voteContextLabel,
 } from "./votes";
 
 describe("isYesVote / isNoVote", () => {
@@ -89,5 +91,60 @@ describe("repAlignsWithUser", () => {
     expect(repAlignsWithUser(null, "For")).toBe("incomparable");
     expect(repAlignsWithUser("", "Against")).toBe("incomparable");
     expect(repAlignsWithUser("Maybe", "For")).toBe("incomparable");
+  });
+});
+
+describe("voteContextLabel", () => {
+  it("adds nothing to a vote on passage", () => {
+    expect(voteContextLabel("passage")).toBeNull();
+    expect(voteContextLabel("passage_suspension")).toBeNull();
+  });
+
+  it("says what any other vote was on", () => {
+    expect(voteContextLabel("cloture")).toBe("to end debate (cloture)");
+    expect(voteContextLabel("procedural")).toBe("on a procedural step");
+    expect(voteContextLabel("veto_override")).toBe("to override the veto");
+    expect(voteContextLabel("recommit")).toBe(
+      "to send it back to committee (recommit)",
+    );
+  });
+
+  it("never leaves a vote unlabelled", () => {
+    // Categories that are in the table, or that official-votes can add to it.
+    for (const category of [
+      "impeachment",
+      "unknown",
+      "amendment",
+      "nomination",
+      "treaty",
+      "conviction",
+      "quorum",
+      "leadership",
+      null,
+      undefined,
+    ]) {
+      expect(voteContextLabel(category)).toBeTruthy();
+    }
+  });
+
+  it("says when a yes was a vote to put the measure aside", () => {
+    expect(voteContextLabel("impeachment", "table")).toBe(
+      "to set it aside (table)",
+    );
+    expect(voteContextLabel("procedural", "refer")).toBe(
+      "to send it to committee (refer)",
+    );
+  });
+});
+
+describe("voteCategoryLabel", () => {
+  it("doesn't call a vote on tabling an impeachment an impeachment vote", () => {
+    expect(voteCategoryLabel("impeachment")).toBe("Procedural");
+  });
+
+  it("names every category, known or not", () => {
+    expect(voteCategoryLabel("recommit")).toBe("Motion to recommit");
+    expect(voteCategoryLabel("unknown")).toBe("Other vote");
+    expect(voteCategoryLabel(null)).toBe("Other vote");
   });
 });

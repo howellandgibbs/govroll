@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import {
+  findRollCallResult,
+  readRollCallResults,
+} from "@/lib/roll-call-result";
+import { PASSAGE_CATEGORIES, settlesBill } from "@/lib/votes";
 
 export async function GET(
   _request: Request,
@@ -9,31 +14,15 @@ export async function GET(
   const id = parseInt(billId);
 
   try {
-    const passageCategories = [
-      "passage",
-      "passage_suspension",
-      "veto_override",
-    ];
-
-    const [publicVotes, passageVotes, latestVersion] = await Promise.all([
+    const [publicVotes, actions, latestVersion] = await Promise.all([
       prisma.vote.groupBy({
         by: ["voteType"],
         where: { billId: id },
         _count: { voteType: true },
       }),
-      // Get passage roll call votes (not amendments/procedural)
-      prisma.representativeVote.findMany({
-        where: {
-          billId: id,
-          category: { in: passageCategories },
-        },
-        select: {
-          vote: true,
-          rollCallNumber: true,
-          chamber: true,
-          votedAt: true,
-          category: true,
-        },
+      prisma.billAction.findMany({
+        where: { billId: id },
+        select: { actionDate: true, text: true },
       }),
       prisma.billTextVersion.findFirst({
         where: { billId: id },
@@ -47,20 +36,33 @@ export async function GET(
       }),
     ]);
 
-    // Fall back to all votes if no passage-categorized votes found
-    const congressionalVotes =
-      passageVotes.length > 0
-        ? passageVotes
-        : await prisma.representativeVote.findMany({
-            where: { billId: id },
-            select: {
-              vote: true,
-              rollCallNumber: true,
-              chamber: true,
-              votedAt: true,
-              category: true,
-            },
-          });
+    // The members' votes say who voted how. What came of it, and the count, are
+    // in the bill's action log.
+    const officialResults = readRollCallResults(actions);
+
+    // Only the votes that can have settled the bill. A big one has dozens of
+    // others, and any of those would read as its result.
+    const congressionalVotes = await prisma.representativeVote.findMany({
+      where: {
+        billId: id,
+        OR: [
+          { category: { in: [...PASSAGE_CATEGORIES] } },
+          ...officialResults
+            .filter((r) => r.motion && r.carried)
+            .map((r) => ({
+              chamber: r.chamber.toLowerCase(),
+              rollCallNumber: r.number,
+            })),
+        ],
+      },
+      select: {
+        vote: true,
+        rollCallNumber: true,
+        chamber: true,
+        votedAt: true,
+        category: true,
+      },
+    });
 
     // Group congressional votes by roll call
     const rollCallMap = new Map<
@@ -75,10 +77,8 @@ export async function GET(
     >();
 
     for (const cv of congressionalVotes) {
-      const key =
-        cv.rollCallNumber != null
-          ? `${cv.chamber}-${cv.rollCallNumber}`
-          : "legacy";
+      // The numbers start again every year, and a bill can last two.
+      const key = `${cv.chamber}-${cv.rollCallNumber}-${cv.votedAt?.getUTCFullYear()}`;
       if (!rollCallMap.has(key)) {
         rollCallMap.set(key, {
           rollCallNumber: cv.rollCallNumber,
@@ -109,7 +109,10 @@ export async function GET(
           vote,
           count,
         })),
-      }));
+        result: findRollCallResult(officialResults, rc),
+      }))
+      // Another year's vote can have the number of the one that set it aside.
+      .filter(settlesBill);
 
     // Also provide the flat aggregation for backward compat
     const allCongressionalVotes: Record<string, number> = {};

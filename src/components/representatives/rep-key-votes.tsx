@@ -3,7 +3,7 @@
 import Link from "next/link";
 import type { RepVoteRecord } from "@/types";
 import { billHref } from "@/lib/bills/url";
-import { isYesVote } from "@/lib/votes";
+import { isYesVote, voteContextLabel } from "@/lib/votes";
 
 interface RepKeyVotesProps {
   keyVotes: RepVoteRecord[];
@@ -25,6 +25,8 @@ function formatVoteDate(record: RepVoteRecord): string {
     month: "short",
     day: "numeric",
     year: "numeric",
+    // Votes are stored in Washington time, written as if it were UTC.
+    timeZone: "UTC",
   });
 }
 
@@ -43,6 +45,8 @@ export function RepKeyVotes({ keyVotes, repFirstName }: RepKeyVotesProps) {
       <div className="space-y-2">
         {keyVotes.map((vote) => {
           const yes = isYesVote(vote.repVote);
+          // Only a veto override has one here.
+          const context = voteContextLabel(vote.category);
           return (
             <div
               key={`${vote.billId}-${vote.rollCallNumber ?? "x"}`}
@@ -63,6 +67,7 @@ export function RepKeyVotes({ keyVotes, repFirstName }: RepKeyVotesProps) {
                 </Link>
                 <p className="text-ink-muted mt-0.5 text-sm tabular-nums">
                   {formatVoteDate(vote)}
+                  {context && ` · ${context}`}
                 </p>
               </div>
             </div>

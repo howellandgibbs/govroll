@@ -1,29 +1,44 @@
 /**
- * Per-chamber passage summary for a bill.
+ * What each chamber did with a bill, for the panel that lists how the visitor's
+ * representatives voted on it.
  *
- * Congress doesn't record individual votes for voice votes, unanimous
- * consent, or suspension-of-the-rules passages that are agreed to by voice.
- * The majority of enacted bills (naming bills, technical fixes, ceremonial
- * resolutions) pass this way — so "no votes from your reps" is usually a
- * procedural fact about Congress, not about the reps.
+ * Most bills pass by voice vote or unanimous consent, which leave no record of
+ * how each member voted. So "no votes from your representatives" is usually a
+ * fact about Congress, not about them, and the panel says so.
  *
- * We infer this signal from what's already in our DB: for each chamber we
- * know the bill reached, do we have any RepresentativeVote rows? If yes, a
- * roll call happened. If no, the chamber agreed by a method that didn't
- * produce individual records.
- *
- * A chamber can also be `rejected` — it voted on the bill (or on a key
- * procedural step like cloture or suspension of the rules) and the bill
- * didn't advance. That's distinct from `pending` (chamber hasn't acted)
- * and the UI needs the difference to avoid claiming "hasn't voted yet"
- * when reps are actually on record voting against the bill.
+ * What happened comes from the bill's action log. This once went by whether we
+ * held any member votes: with none, readers were told that no record existed,
+ * though for nearly every vote before April 2024 we just hadn't loaded it.
  */
+import {
+  readBillHistory,
+  storedActionRows,
+  type BillEvent,
+} from "./bill-events";
+import { stoppedByCongressEnd } from "./momentum";
+import {
+  checkStoredStatus,
+  isDefeat,
+  showsDefeat,
+} from "./reconcile-bill-status";
+import { readRollCallResult } from "./roll-call-result";
+
 export type ChamberName = "house" | "senate";
 
+/**
+ * - `passed_with_rollcall`: it passed, and we have member votes on passage.
+ * - `passed_without_rollcall`: it passed, and we have none. `how` says why.
+ * - `rejected`: it voted on the bill, or on a step the bill needed, and the
+ *   bill didn't get through.
+ * - `voted`: we have member votes on passage, and the log doesn't say yet how
+ *   the vote came out.
+ * - `pending`: it hasn't voted on passage.
+ */
 export type ChamberPassageStatus =
   | "passed_with_rollcall"
   | "passed_without_rollcall"
   | "rejected"
+  | "voted"
   | "pending";
 
 /**
@@ -31,17 +46,29 @@ export type ChamberPassageStatus =
  * different parliamentary situations and the UI surfaces different
  * copy for each.
  *
- * - `passage`: chamber voted directly on the bill (or on suspension
- *   passing the bill — `passage_suspension` category) and a majority
- *   voted no.
+ * - `passage`: chamber voted directly on the bill and voted it down.
  * - `cloture`: Senate only. Cloture motion to end debate failed to
  *   reach 60 votes; the bill is filibustered and stuck unless
  *   cloture succeeds in a later attempt.
  * - `suspension`: House only. Suspension of the rules (a fast-track
  *   procedure that requires 2/3) failed; the bill could come back
  *   under regular order.
+ * - `tabled`: set aside, which ends it without a vote on the bill itself.
+ * - `postponed`: set aside for good, which ends it the same way.
+ * - `changes`: passed a version of its own, then voted down the other
+ *   chamber's.
  */
-export type RejectionReason = "passage" | "cloture" | "suspension";
+export type RejectionReason =
+  | "passage"
+  | "cloture"
+  | "suspension"
+  | "tabled"
+  | "postponed"
+  | "changes";
+
+type UnrecordedVote = "voice" | "consent";
+/** `rule`: under the terms of another resolution, without its own vote. */
+export type DecisionMethod = "recorded" | UnrecordedVote | "rule";
 
 export interface ChamberPassage {
   chamber: ChamberName;
@@ -55,11 +82,32 @@ export interface ChamberPassage {
   /** Only set when status === "rejected". Tells the UI which
    * parliamentary situation produced the rejection. */
   rejectionReason?: RejectionReason;
+  /** How the chamber passed or rejected it. Left out when the log doesn't say,
+   * and when we have the votes themselves to show. */
+  how?: DecisionMethod;
+  /** How it had passed an earlier version, when `how` is "rule" because
+   * another resolution settled the last changes. */
+  earlier?: UnrecordedVote;
+  /** The official count, when `how` is "recorded". */
+  count?: { yeas: number; nays: number };
+  /** Its Congress ended before the bill got through, so nothing more can
+   * happen to it. */
+  ended?: boolean;
+  /** Set on a "pending" chamber when we have no action log for a bill of an
+   * ended Congress, so the chamber may have voted without our knowing. */
+  unknown?: boolean;
 }
 
 export interface BillStatusInput {
   billType: string;
   currentStatus: string;
+}
+
+interface StoredAction {
+  actionDate: Date;
+  chamber: string | null;
+  text: string;
+  actionType: string | null;
 }
 
 export interface ChamberRollCalls {
@@ -80,6 +128,8 @@ const BOTH_CHAMBERS_PASSED_STATUSES = new Set([
   // chambers. They don't go to the President, so they never reach
   // `enacted_*` — `passed_concurrentres` is the terminal "passed" state.
   "passed_concurrentres",
+  // Each passed a version, and one voted down the other's.
+  "prov_kill_pingpongfail",
 ]);
 
 function bothChambersPassed(currentStatus: string): boolean {
@@ -111,6 +161,8 @@ function originChamber(billType: string): ChamberName | null {
  *   regardless of bill origin.
  * - `prov_kill_suspensionfailed`: House suspension-of-the-rules failed.
  *   Always House regardless of bill origin.
+ * - `prov_kill_pingpongfail`: one chamber voted down the other's version.
+ *   Only `setback`, the event in the log, says which.
  *
  * Note: this function reports per-chamber rejection, not bill-level
  * disposition. A house_bill with cloture failed has the House passing
@@ -119,18 +171,27 @@ function originChamber(billType: string): ChamberName | null {
 function chamberRejection(
   chamber: ChamberName,
   bill: BillStatusInput,
+  setback?: BillEvent,
 ): RejectionReason | null {
   switch (bill.currentStatus) {
     case "fail_originating_house":
     case "fail_second_house":
-      return chamber === "house" ? "passage" : null;
     case "fail_originating_senate":
     case "fail_second_senate":
-      return chamber === "senate" ? "passage" : null;
+      if (!bill.currentStatus.endsWith(chamber)) return null;
+      return setback?.kind === "failed" &&
+        (setback.how === "tabled" || setback.how === "postponed")
+        ? setback.how
+        : "passage";
     case "prov_kill_cloturefailed":
       return chamber === "senate" ? "cloture" : null;
     case "prov_kill_suspensionfailed":
       return chamber === "house" ? "suspension" : null;
+    case "prov_kill_pingpongfail":
+      return setback?.kind === "rejected" &&
+        setback.chamber.toLowerCase() === chamber
+        ? "changes"
+        : null;
     default:
       return null;
   }
@@ -239,96 +300,141 @@ export function chamberIsRelevant(
   return false;
 }
 
+/** Whether this is `chamber` agreeing to a version of the bill. Overriding a
+ *  veto isn't: it had already passed. */
+function isAgreement(e: BillEvent, chamber: ChamberName): boolean {
+  return (
+    (e.kind === "passed" ||
+      e.kind === "accepted" ||
+      e.kind === "amended" ||
+      e.kind === "conference_agreed") &&
+    e.chamber.toLowerCase() === chamber
+  );
+}
+
+function methodIn(text: string): UnrecordedVote | "rule" | null {
+  if (/\bvoice vote\b/i.test(text)) return "voice";
+  if (/\bunanimous consent\b|\bwithout objection\b/i.test(text)) {
+    return "consent";
+  }
+  if (/\bpursuant to (?:the provisions of )?H\. ?Res\b/i.test(text)) {
+    return "rule";
+  }
+  return null;
+}
+
+/**
+ * How a chamber took a decision, from the rows of the log that record it.
+ *
+ * It can take the same one twice, as when it passes a bill by voice vote and
+ * later agrees to the other chamber's changes 372-51. The recorded vote is the
+ * one worth telling.
+ */
+function howDecided(
+  billType: string,
+  actions: readonly StoredAction[],
+  isDecision: (e: BillEvent) => boolean,
+): Pick<ChamberPassage, "how" | "earlier" | "count"> {
+  const rows = actions
+    .filter((a) =>
+      readBillHistory(billType, storedActionRows([a])).events.some(isDecision),
+    )
+    .sort((a, b) => b.actionDate.getTime() - a.actionDate.getTime());
+
+  for (const row of rows) {
+    const vote = readRollCallResult(row);
+    if (vote) {
+      return { how: "recorded", count: { yeas: vote.yeas, nays: vote.nays } };
+    }
+  }
+  const methods = rows.flatMap(({ text }) => methodIn(text) ?? []);
+  if (methods.length === 0) return {};
+  const earlier = methods.find((m) => m !== "rule");
+  return methods[0] === "rule" && earlier
+    ? { how: "rule", earlier }
+    : { how: methods[0] };
+}
+
 /**
  * Compute per-chamber passage status. Returns only chambers that are
- * relevant to the bill (i.e. origin, reached, or rejected).
+ * relevant to the bill (i.e. origin, reached, or rejected), and any we hold
+ * passage votes for.
  *
- * Status precedence per chamber:
- *   passed_* > rejected > pending
- * A chamber can't simultaneously have passed and rejected the bill
- * for a given currentStatus, so the precedence is just defensive.
- *
- * Roll-call override: if we have a passage-category roll call recorded
- * in our DB for a chamber, treat that chamber as having passed even
- * when `currentStatus` says otherwise. GovTrack's status feed and our
- * roll-call ingest are independent pipelines, and the votes pipeline
- * is the more reliable of the two — a stale status shouldn't make us
- * announce "the House hasn't voted yet" right next to the 224-200
- * passage roll call we already display. Direct evidence (we have the
- * names) wins over the indirect signal (a status string).
+ * The status is the one the bill page shows: the stored one, corrected by the
+ * action log. Votes and actions are fetched by separate jobs, so we can hold a
+ * vote on passage before the log says how it came out. That's `voted`, and
+ * never passed: a vote on passage can be lost.
  */
 export function summarizeChamberPassage(
-  bill: BillStatusInput,
+  stored: BillStatusInput & {
+    congressNumber: number | null;
+    latestActionDate: Date | null;
+  },
+  actions: readonly StoredAction[],
   rollCalls: RollCallCounts,
+  now: Date = new Date(),
 ): ChamberPassage[] {
+  const { billType } = stored;
+  const { history, corrected } = checkStoredStatus(stored, actions);
+  const bill = { billType, currentStatus: corrected ?? stored.currentStatus };
+  const setback = isDefeat(bill.currentStatus)
+    ? history.events.filter((e) => showsDefeat(bill.currentStatus, e)).at(-1)
+    : undefined;
+  const ended =
+    stoppedByCongressEnd(bill.currentStatus, stored.congressNumber, now) !==
+    null;
+
   const chambers: ChamberName[] = ["house", "senate"];
   const results: ChamberPassage[] = [];
 
   for (const chamber of chambers) {
     const { passage, procedural } = rollCalls[chamber];
-    const hasPassageRollCall = passage > 0;
+    if (!chamberIsRelevant(chamber, bill) && passage === 0) continue;
 
-    // A passage roll call is itself proof the chamber acted, so the
-    // chamber is relevant even if currentStatus hasn't caught up yet.
-    if (!chamberIsRelevant(chamber, bill) && !hasPassageRollCall) continue;
-
-    if (chamberHasPassed(chamber, bill)) {
+    const base = {
+      chamber,
+      passageRollCallCount: passage,
+      proceduralRollCallCount: procedural,
+      ended,
+    };
+    const rejection = chamberRejection(chamber, bill, setback);
+    if (rejection) {
+      results.push({
+        ...base,
+        status: "rejected",
+        rejectionReason: rejection,
+        ...howDecided(
+          billType,
+          actions,
+          (e) =>
+            e.kind === setback?.kind &&
+            e.date === setback.date &&
+            showsDefeat(bill.currentStatus, e),
+        ),
+      });
+    } else if (!chamberHasPassed(chamber, bill)) {
+      results.push(
+        passage > 0
+          ? { ...base, status: "voted" }
+          : {
+              ...base,
+              status: "pending",
+              unknown: ended && actions.length === 0,
+            },
+      );
+    } else if (passage > 0) {
       // Only a passage-category roll call proves the chamber recorded
       // names on final disposition. Procedural roll calls (motion to
       // suspend, motion to recommit, cloture) happen even when the
       // final disposition itself was by voice / unanimous consent.
+      results.push({ ...base, status: "passed_with_rollcall" });
+    } else {
       results.push({
-        chamber,
-        status:
-          passage > 0 ? "passed_with_rollcall" : "passed_without_rollcall",
-        passageRollCallCount: passage,
-        proceduralRollCallCount: procedural,
+        ...base,
+        status: "passed_without_rollcall",
+        ...howDecided(billType, actions, (e) => isAgreement(e, chamber)),
       });
-      continue;
     }
-
-    const rejection = chamberRejection(chamber, bill);
-    if (rejection !== null) {
-      // Rejection beats the roll-call override: a `passage` category
-      // roll call only means the vote *was* a passage vote, not that
-      // it succeeded. A failed suspension or fail_originating_house
-      // has a passage-type roll call AND a definitive rejection
-      // status — the rejection wins.
-      results.push({
-        chamber,
-        status: "rejected",
-        passageRollCallCount: passage,
-        proceduralRollCallCount: procedural,
-        rejectionReason: rejection,
-      });
-      continue;
-    }
-
-    if (hasPassageRollCall) {
-      // Roll-call override: status doesn't think the chamber passed
-      // and doesn't think it rejected, but we have a passage roll
-      // call in our DB. Direct evidence (we have the names) wins
-      // over the indirect signal — without this override the UI
-      // shows "hasn't held a final vote yet" next to a 224-200
-      // passage roll call we already display elsewhere on the page.
-      results.push({
-        chamber,
-        status: "passed_with_rollcall",
-        passageRollCallCount: passage,
-        proceduralRollCallCount: procedural,
-      });
-      continue;
-    }
-
-    // Pending: chamber hasn't acted on passage yet. May still have
-    // procedural roll calls (motion to discharge, motion to proceed,
-    // etc.) that signal where reps stand.
-    results.push({
-      chamber,
-      status: "pending",
-      passageRollCallCount: 0,
-      proceduralRollCallCount: procedural,
-    });
   }
 
   return results;

@@ -254,7 +254,8 @@ function formatSectionsForPrompt(
 export interface RepVoteContext {
   /** Display name, e.g. "Rep. Alexandria Ocasio-Cortez (D-NY-14)". */
   displayName: string;
-  /** Normalized vote: "Yes", "No", "Present", "Did not vote". */
+  /** Normalized vote ("Yes", "No", "Present", "Not Voting"), followed by what
+   *  it was on when that wasn't passage of the bill. */
   voteLabel: string;
   /** ISO date of the roll call, if known. */
   voteDate: string | null;
@@ -363,7 +364,7 @@ function formatRepVoteContextBlock(ctx: RepVoteContext | null | undefined) {
       "The user is asking why this representative voted the way they did. You do NOT have access to the representative's public statements, press releases, or floor remarks — only the bill's contents and the verified vote above. Do not claim the voting record is unavailable (it is shown above). Do this in your answer:",
     );
     lines.push(
-      '1. State the verified vote up front in plain language (e.g. "Rep. Smith voted No on this bill on March 12, 2026.").',
+      '1. State the verified vote up front in plain language (e.g. "Rep. Smith voted No on this bill on March 12, 2026."). If the vote wasn\'t on the bill itself, say what it was on.',
     );
     lines.push(
       "2. Explain what the bill actually does, drawing only from the bill text or summary above. Note specific provisions a member of that representative's party or constituency might object to or support. Frame these as plausible considerations, not as the representative's stated reasons.",

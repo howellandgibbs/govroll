@@ -129,6 +129,15 @@ describe("groupVotesByBill", () => {
     expect(groupVotesByBill(records, null)[0].hasMixedStances).toBe(false);
   });
 
+  it("does not call yes on a bill and no on an amendment a mixed stance", () => {
+    const records = [
+      rec({ rollCallNumber: 1, category: "amendment", repVote: "No" }),
+      rec({ rollCallNumber: 2, category: "recommit", repVote: "No" }),
+      rec({ rollCallNumber: 3, category: "passage", repVote: "Aye" }),
+    ];
+    expect(groupVotesByBill(records, null)[0].hasMixedStances).toBe(false);
+  });
+
   it("attaches the user's vote and bill-level alignment status", () => {
     const records = [
       rec({ billId: 7, rollCallNumber: 1, category: "passage", repVote: "No" }),
@@ -136,6 +145,16 @@ describe("groupVotesByBill", () => {
     const groups = groupVotesByBill(records, { 7: "Against" });
     expect(groups[0].userVote).toBe("Against");
     expect(groups[0].alignment).toBe("match");
+  });
+
+  it("doesn't compare a vote that wasn't on passage", () => {
+    // H.Res. 939: the member voted to table it, and the user is for it.
+    const [group] = groupVotesByBill(
+      [rec({ category: "impeachment", repVote: "Yea" })],
+      { 1: "For" },
+    );
+    expect(group.userVote).toBe("For");
+    expect(group.alignment).toBe("incomparable");
   });
 
   it("orders groups by primary-vote date, most recent first", () => {
@@ -201,6 +220,19 @@ describe("computeBillAlignment", () => {
     const result = computeBillAlignment(records, { 1: "For", 2: "For" });
     expect(result).toEqual({ aligned: 1, comparable: 1, pct: 100 });
   });
+
+  it.each(["impeachment", "procedural", "cloture", "amendment", "recommit"])(
+    "leaves out a bill with only %s votes",
+    (category) => {
+      const records = [
+        rec({ billId: 1, category, repVote: "Yea" }),
+        rec({ billId: 2, category: "passage", repVote: "Nay" }),
+      ];
+      expect(computeBillAlignment(records, { 1: "For", 2: "Against" })).toEqual(
+        { aligned: 1, comparable: 1, pct: 100 },
+      );
+    },
+  );
 
   it("returns null pct when no comparable votes exist", () => {
     const result = computeBillAlignment([], { 1: "For" });
