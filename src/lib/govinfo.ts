@@ -45,6 +45,28 @@ export interface GovInfoTextResult {
 
 const UA = "Govroll/1.0 (civic transparency; +https://govroll.com)";
 
+const xmlUrl = (pkg: string) =>
+  `https://www.govinfo.gov/content/pkg/${pkg}/xml/${pkg}.xml`;
+
+/** Download one version of a bill, such as "BILLS-119hr945ih". Null if GovInfo
+ *  doesn't have it. */
+export async function fetchGovInfoXml(pkg: string): Promise<string | null> {
+  try {
+    const res = await axios.get<string>(xmlUrl(pkg), {
+      timeout: 15_000,
+      responseType: "text",
+      maxRedirects: 5,
+      headers: { "User-Agent": UA },
+      transformResponse: [(data) => data],
+    });
+    if (typeof res.data !== "string" || res.data.length < 200) return null;
+    const head200 = res.data.slice(0, 200);
+    return /<\?xml|<bill|<resolution/i.test(head200) ? res.data : null;
+  } catch {
+    return null;
+  }
+}
+
 /** HEAD probe returning priority-index on hit, -1 on miss. */
 async function probeExists(
   url: string,
@@ -54,7 +76,7 @@ async function probeExists(
     const head = await axios.head(url, {
       timeout: 5_000,
       validateStatus: () => true,
-      maxRedirects: 5,
+      maxRedirects: 0, // a miss redirects to an error page
       headers: { "User-Agent": UA },
     });
     if (head.status !== 200) return -1;
@@ -75,6 +97,9 @@ async function probeExists(
  * Parallel probing keeps per-bill cost to roughly one round-trip instead of
  * serial 13×; total time ~1s rather than ~2-4s, which keeps the per-function
  * budget within Vercel's 60s cap.
+ *
+ * Only for a bill whose versions Congress.gov doesn't list: Node opens a new
+ * connection for every HEAD, so this sends far more than a download does.
  */
 export async function fetchBillTextFromGovInfo(
   congress: number,
@@ -83,11 +108,7 @@ export async function fetchBillTextFromGovInfo(
 ): Promise<GovInfoTextResult | null> {
   const urls = VERSION_CODES.map((v, idx) => {
     const pkg = `BILLS-${congress}${apiBillType}${billNumber}${v}`;
-    return {
-      version: v,
-      idx,
-      url: `https://www.govinfo.gov/content/pkg/${pkg}/xml/${pkg}.xml`,
-    };
+    return { version: v, idx, pkg, url: xmlUrl(pkg) };
   });
 
   // Fire all HEADs in parallel. Each returns its priority index on hit.
@@ -99,22 +120,8 @@ export async function fetchBillTextFromGovInfo(
   if (!Number.isFinite(bestIdx)) return null;
 
   const target = urls[bestIdx];
-
-  try {
-    const res = await axios.get<string>(target.url, {
-      timeout: 15_000,
-      responseType: "text",
-      maxRedirects: 5,
-      headers: { "User-Agent": UA },
-      transformResponse: [(data) => data],
-    });
-    if (typeof res.data !== "string" || res.data.length < 200) return null;
-    const head200 = res.data.slice(0, 200);
-    if (!/<\?xml|<bill|<resolution/i.test(head200)) return null;
-    return { xml: res.data, versionCode: target.version, url: target.url };
-  } catch {
-    return null;
-  }
+  const xml = await fetchGovInfoXml(target.pkg);
+  return xml ? { xml, versionCode: target.version, url: target.url } : null;
 }
 
 /** Exported for logging/testing — which codes we try, in order. */

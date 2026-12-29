@@ -15,7 +15,7 @@ import {
 } from "../lib/version-helpers";
 import { parseBillId } from "../lib/parse-bill-id";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
-import { fetchBillTextFromGovInfo } from "../lib/govinfo";
+import { fetchBillTextFromGovInfo, fetchGovInfoXml } from "../lib/govinfo";
 import { PARSER_REPAIRED_AT } from "../lib/stale-bill-content";
 import { Prisma } from "../generated/prisma/client";
 
@@ -129,21 +129,11 @@ export async function fetchBillTextFunction(
           continue;
         }
 
-        // Fire every network call in parallel — title, metadata, Congress.gov
-        // /text, and the GovInfo probe. Previously these ran serially: title
-        // + metadata → then /text → then (if empty) GovInfo. Running GovInfo
-        // speculatively adds ~1s of network when Congress.gov has the text,
-        // but saves ~1-2s on the common case where Congress.gov /text returns
-        // an empty array for a bill GovInfo has fully published. Given that
-        // ~90% of our backlog has empty Congress.gov /text responses, the
-        // net effect is fewer seconds per bill and a much higher hit rate.
-        const [officialTitle, metadata, allVersions, govInfoResult] =
-          await Promise.all([
-            fetchOfficialBillTitle(congress, apiBillType, billNumber),
-            fetchBillMetadata(congress, apiBillType, billNumber),
-            fetchAllTextVersions(congress, apiBillType, billNumber),
-            fetchBillTextFromGovInfo(congress, apiBillType, billNumber),
-          ]);
+        const [officialTitle, metadata, allVersions] = await Promise.all([
+          fetchOfficialBillTitle(congress, apiBillType, billNumber),
+          fetchBillMetadata(congress, apiBillType, billNumber),
+          fetchAllTextVersions(congress, apiBillType, billNumber),
+        ]);
 
         contentRead =
           allVersions !== null &&
@@ -169,12 +159,15 @@ export async function fetchBillTextFunction(
         }
 
         if (allVersions === null || allVersions.length === 0) {
-          // Congress.gov /text returned empty — fall through to the GovInfo
-          // result we fetched speculatively above. The congress.gov API's
-          // /text endpoint is inconsistent — many published bills return
-          // an empty textVersions array even though the XML is available
-          // at https://www.govinfo.gov/content/pkg/BILLS-*/xml/*.xml.
-          const gi = govInfoResult;
+          // The congress.gov API's /text endpoint is inconsistent — many
+          // published bills return an empty textVersions array even though the
+          // XML is available at
+          // https://www.govinfo.gov/content/pkg/BILLS-*/xml/*.xml.
+          const gi = await fetchBillTextFromGovInfo(
+            congress,
+            apiBillType,
+            billNumber,
+          );
           if (!gi) {
             console.warn(
               `No text versions found for ${bill.billId} on Congress.gov or GovInfo.`,
@@ -298,10 +291,21 @@ export async function fetchBillTextFunction(
             if (existing.createdAt >= PARSER_REPAIRED_AT) continue;
           }
 
-          // Download and parse text for this version
-          const fullText = await downloadAndParse(version, bill.billId);
-          // Rate limit between downloads
-          await new Promise((resolve) => setTimeout(resolve, 1000));
+          // GovInfo has the same file, and congress.gov turns us away after
+          // several hundred downloads in a few minutes.
+          const xml = await fetchGovInfoXml(
+            `BILLS-${congress}${apiBillType}${billNumber}${versionCode}`,
+          );
+          let fullText: string | null = await parseToFullText(
+            xml,
+            null,
+            bill.billId,
+          );
+          if (!fullText) {
+            fullText = await downloadAndParse(version, bill.billId);
+            // Rate limit between downloads
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+          }
 
           if (existing?.fullText) {
             if (!fullText) contentRead = false; // still to be checked
@@ -324,8 +328,8 @@ export async function fetchBillTextFunction(
 
           // Upsert the version record. textLength mirrors fullText: set it
           // whenever we write text so the size-threshold scans never need
-          // to detoast fullText (downloadAndParse returns a non-empty
-          // string or null, so a truthy check is sufficient).
+          // to detoast fullText (it's a non-empty string or null here, so a
+          // truthy check is sufficient).
           await prisma.billTextVersion.upsert({
             where: { billId_versionCode: { billId: bill.id, versionCode } },
             update: {
