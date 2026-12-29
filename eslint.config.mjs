@@ -44,6 +44,19 @@ const eslintConfig = defineConfig([
           caughtErrorsIgnorePattern: "^_",
         },
       ],
+      // TanStack Query starts a real timer for any finite gcTime, on the
+      // server too, and the timer keeps that page's whole render in memory
+      // until it fires. A 24-hour one in the header ran the server out of
+      // memory several times a day (Dec 2026).
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "ObjectExpression > Property[key.name='gcTime']:not([value.name='Infinity'])",
+          message:
+            "A finite gcTime keeps every server render in memory until it expires. Leave it out: a query stays cached while a component using it is mounted.",
+        },
+      ],
     },
   },
   // Playwright specs have their own test globals (`test`, `expect`) and
