@@ -91,6 +91,8 @@ function coalitionLine(
   if (otherCount) parts.push(`${otherCount} I`);
   const split = parts.join(", ");
   const noun = `cosponsor${count === 1 ? "" : "s"}`;
+  // A new bill's count is here before its cosponsors' parties are.
+  if (!split) return `${count} ${noun}`;
 
   // Bipartisan threshold: ≥3 from the minority major party (same heuristic as
   // momentum scoring in src/lib/momentum.ts).
