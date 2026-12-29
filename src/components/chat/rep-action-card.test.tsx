@@ -60,6 +60,16 @@ it("says what a member voted on when it wasn't the bill", () => {
   expect(container).toHaveTextContent("OH-3 · Voted Yes to set it aside");
 });
 
+it("doesn't claim to know whether a member explained their vote", () => {
+  const { container } = render(
+    <RepActionCard promoted={rep()} userReps={[]} isWhyIntent />,
+  );
+  expect(container).toHaveTextContent(
+    "Govroll has no statement from Test Member on this vote — call their office to ask why",
+  );
+  expect(container).not.toHaveTextContent(/publicly|explained/);
+});
+
 it("says it in the list of your own members too", () => {
   const { container } = render(
     <RepActionCard promoted={null} userReps={[toTable]} isWhyIntent={false} />,

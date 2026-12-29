@@ -114,7 +114,7 @@ function PromotedRep({
     if (isWhyIntent && hasVote) {
       return isUserRep
         ? `Call ${rep.lastName}'s office to ask why they voted ${voteLabel}`
-        : `${rep.name} hasn't publicly explained this vote — call their office to ask`;
+        : `Govroll has no statement from ${rep.name} on this vote — call their office to ask why`;
     }
     return isUserRep
       ? `Tell ${rep.lastName} how you want them to vote`
