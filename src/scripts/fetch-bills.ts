@@ -273,6 +273,10 @@ export async function fetchBillsFunction(
  * can read. We used to take the first 5,000 and move on, which left out bills of
  * this Congress that we didn't have. Its share is small (563 and 895), so when a
  * window is too big, read only the Congresses we follow.
+ *
+ * Should one of those ever have more than 5,000 by itself, the rest are passed
+ * over: a run that can't finish a window holds up every bill after it. Any we
+ * don't have, backfill-missing-bills brings in.
  */
 async function fetchWindow(window: {
   fromDateTime: string;
@@ -285,11 +289,6 @@ async function fetchWindow(window: {
   const followed: CongressListBill[] = [];
   for (const congress of followedCongresses()) {
     const bills = await fetchCongressBillsByUpdate({ ...window, congress });
-    if (!bills) {
-      console.warn(
-        `[fetch-bills] too many changes to read for the ${congress}th Congress, ${window.fromDateTime} to ${window.toDateTime}`,
-      );
-    }
     followed.push(...(bills ?? []));
   }
   return followed;
@@ -352,10 +351,13 @@ export async function importBill(
     Number(bill.number),
     signal,
   );
+  // Without them, a bill that has passed would say it was only introduced.
+  if (!actions) {
+    throw new Error(`Congress.gov didn't give the actions of ${billId}`);
+  }
   await createBill(bill, bill.introducedDate, {
     ...sponsorColumns(bill),
-    // If they couldn't be read, backfill-bill-actions corrects the status.
-    ...(actions && historyColumns(bill.type, actions)),
+    ...historyColumns(bill.type, actions),
   });
   return "created";
 }

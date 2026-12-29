@@ -73,9 +73,9 @@ export const CRON_JOBS: readonly CronJobSpec[] = [
   { name: "refresh-bill-metadata", everyMinutes: 240 },
   { name: "backfill-bill-text", everyMinutes: 120 },
   { name: "backfill-cosponsors", everyMinutes: 180 },
-  // 02:00, 08:00, … UTC: always beside backfill-bill-text, which takes as long,
-  // so it adds little Cloud Run time, and never beside fetch-bills, whose new
-  // bills it would otherwise go and fetch as well.
+  // 02:00, 08:00, … UTC: always beside backfill-bill-text, which takes longer
+  // unless bills are missing, so it adds little Cloud Run time, and never beside
+  // fetch-bills, whose new bills it would otherwise go and fetch as well.
   { name: "backfill-missing-bills", everyMinutes: 360, offsetMinutes: 120 },
   { name: "evaluate-budget", everyMinutes: 60 },
   // The header's "Is Congress in session?" widget; resolve.ts treats data

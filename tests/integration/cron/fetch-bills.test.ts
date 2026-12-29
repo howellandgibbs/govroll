@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/fetch-bills/route";
 import { server } from "../msw-server";
@@ -9,6 +9,23 @@ import { invokeCron } from "../invoke";
 // Mirrors toCongressIso() in fetch-bills.ts: Congress.gov's documented
 // "YYYY-MM-DDTHH:mm:ssZ", milliseconds stripped.
 const congressIso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/** Congress.gov's pages of a list this long, with one bill on each. */
+const pagesOf =
+  (count: number) =>
+  ({ request }: { request: Request }) => {
+    const offset = Number(new URL(request.url).searchParams.get("offset"));
+    const bill = {
+      congress: 119,
+      number: `${offset + 1}`,
+      type: "HR",
+      originChamberCode: "H",
+      title: "A bill",
+      introducedDate: "2025-04-01",
+      updateDate: "2026-09-08",
+    };
+    return HttpResponse.json({ bills: [bill], pagination: { count } });
+  };
 
 describe("GET /api/cron/fetch-bills", () => {
   it("rejects missing auth", async () => {
@@ -128,16 +145,25 @@ describe("GET /api/cron/fetch-bills", () => {
   });
 
   describe("when Congress.gov re-stamps its archive", () => {
-    afterEach(() => {
-      vi.useRealTimers();
-    });
-
-    it("reads this Congress's bills in full", async () => {
+    beforeEach(async () => {
       const now = new Date("2026-09-08T19:00:00Z");
       vi.useFakeTimers({ toFake: ["Date"], now });
       await getTestPrisma().ingestCursor.create({
         data: { key: "fetch-bills", cursor: now },
       });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("reads up to 5,000 changes in full", async () => {
+      server.use(http.get("https://api.congress.gov/v3/bill", pagesOf(4751)));
+      expect(await (await invokeCron(GET)).json()).toMatchObject({
+        created: 20,
+      });
+    });
+
+    it("reads this Congress's bills in full when there are more", async () => {
       const bill = {
         congress: 119,
         number: "1241",
@@ -172,6 +198,19 @@ describe("GET /api/cron/fetch-bills", () => {
       ).toMatchObject({ title: "Sanctioning Russia Act of 2025" });
       // One request for each 6-hour window of the 48 hours it goes back.
       expect(pages).toBe(8);
+    });
+
+    it("reads the first 5,000 when this Congress alone has more", async () => {
+      server.use(
+        http.get("https://api.congress.gov/v3/bill", () =>
+          HttpResponse.json({ bills: [], pagination: { count: 28719 } }),
+        ),
+        http.get("https://api.congress.gov/v3/bill/119", pagesOf(20713)),
+      );
+      expect(await (await invokeCron(GET)).json()).toMatchObject({
+        created: 20,
+        done: true,
+      });
     });
   });
 

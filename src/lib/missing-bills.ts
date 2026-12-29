@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@/generated/prisma/client";
+import { fetchBillTextFunction } from "@/scripts/fetch-bill-text";
 import { importBill } from "@/scripts/fetch-bills";
 import { runWithConcurrency } from "./concurrency";
 import {
@@ -21,6 +22,10 @@ import { followedCongresses } from "./stale-bill-content";
  * are, so one we lack shows up as a number we don't have. Not every such number
  * is a bill: some are set aside for a party's leaders, and now and then a later
  * bill is posted before an earlier one.
+ *
+ * Each comes in with its text. backfill-bill-text gets through four or five new
+ * bills a run, so hundreds left to it would take weeks, and hold up the texts of
+ * bills introduced meanwhile.
  */
 
 /** Its IngestCursor row: the last time no bill was missing, or the first run if
@@ -91,8 +96,9 @@ export async function backfillMissingBills(
     throw error;
   }
 
-  // The newest Congress first, and in no particular order within it, so a few
-  // bills Congress.gov keeps failing on can't hold up the rest.
+  // Numbers up to our own highest count too, in case Congress.gov's figure comes
+  // out too low. The newest Congress first, and in no particular order within it,
+  // so a few bills Congress.gov keeps failing on can't hold up the rest.
   const missing = await db.$queryRaw<{ billId: string }[]>`
     SELECT replace(l.id, '#', n::text) AS "billId"
     FROM unnest(
@@ -100,7 +106,11 @@ export async function backfillMissingBills(
       ${lists.map((l) => toBillId(l.type, "#", l.congress))}::text[],
       ${counts}::int[]
     ) AS l(congress, id, count)
-    CROSS JOIN LATERAL generate_series(1, l.count) AS n
+    CROSS JOIN LATERAL (
+      SELECT max(split_part(b."billId", '-', 2)::int) AS highest
+      FROM "Bill" b WHERE b."billId" LIKE replace(l.id, '#', '%')
+    ) AS ours
+    CROSS JOIN LATERAL generate_series(1, greatest(l.count, ours.highest)) AS n
     WHERE NOT EXISTS (
       SELECT 1 FROM "Bill" b WHERE b."billId" = replace(l.id, '#', n::text)
     )
@@ -118,6 +128,7 @@ export async function backfillMissingBills(
         const outcome = await importBill(billId, signal);
         left.delete(billId);
         result[outcome]++;
+        if (outcome === "created") await fetchBillTextFunction(billId, 1, db);
       } catch (error) {
         if (signal.aborted) return;
         if (isQuotaError(error)) {

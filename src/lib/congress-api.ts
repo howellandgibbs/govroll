@@ -2,6 +2,7 @@ import axios from "axios";
 import dayjs from "dayjs";
 import { parseStringPromise } from "xml2js";
 import { BillXmlParser, type ParsedChunk } from "./bill-xml-parser";
+import { runWithConcurrency } from "./concurrency";
 import { reportError } from "./error-reporting";
 import { toBillId } from "./parse-bill-id";
 
@@ -730,14 +731,18 @@ export interface CongressListBill {
   policyArea?: { name?: string };
 }
 
+/** Pages of the change feed read at once. Congress.gov takes about 12 seconds
+ *  over a full one, and no longer when it gets eight at a time. */
+const FEED_CONCURRENCY = 8;
+
 /**
  * Fetch every bill whose Congress.gov `updateDate` falls in `[from, to)`, or
  * null, after one request, when that's more than MAX_PAGES can hold. Give
- * `congress` to read only the bills of that one.
+ * `congress` to read only the bills of that one, and of those the first
+ * MAX_PAGES.
  *
- * Walks pagination with the same 250-row page size used elsewhere in this
- * file. Sorts ascending by updateDate, so rows stay on their page while the
- * next one is fetched.
+ * Sorts ascending by updateDate, so rows stay on their page while the others
+ * are fetched.
  *
  * The `updateDate` filter (rather than `introducedDate`) is deliberate:
  * Congress.gov surfaces a bill in this feed whenever ANY field changes —
@@ -750,10 +755,7 @@ export async function fetchCongressBillsByUpdate(params: {
   congress?: number;
   signal?: AbortSignal;
 }): Promise<CongressListBill[] | null> {
-  const collected: CongressListBill[] = [];
-  let offset = 0;
-
-  for (let page = 0; page < MAX_PAGES; page++) {
+  const readPage = async (page: number) => {
     const res = await withRetry(() =>
       congressApiClient.get(
         params.congress ? `/bill/${params.congress}` : "/bill",
@@ -766,25 +768,30 @@ export async function fetchCongressBillsByUpdate(params: {
             // Congress.gov then ignores the sort without saying so.
             sort: "updateDate asc",
             limit: PAGE_LIMIT,
-            offset,
+            offset: page * PAGE_LIMIT,
           },
           signal: params.signal,
         },
       ),
     );
+    return res.data;
+  };
 
-    if (res.data?.pagination?.count > MAX_PAGES * PAGE_LIMIT) return null;
-    const arr = res.data?.bills;
-    if (!Array.isArray(arr)) break;
-    collected.push(...(arr as CongressListBill[]));
-
-    if (arr.length < PAGE_LIMIT) break;
-    const next: unknown = res.data?.pagination?.next;
-    if (typeof next !== "string" || next.length === 0) break;
-    offset += PAGE_LIMIT;
+  const first = await readPage(0);
+  const count: number = first?.pagination?.count ?? 0;
+  const pages = Math.ceil(count / PAGE_LIMIT);
+  if (pages > MAX_PAGES) {
+    if (!params.congress) return null;
+    console.warn(
+      `Reading ${MAX_PAGES * PAGE_LIMIT} of the ${count} changes to the ${params.congress}th Congress's bills from ${params.fromDateTime} to ${params.toDateTime}`,
+    );
   }
-
-  return collected;
+  const others = Array.from(
+    { length: Math.min(pages, MAX_PAGES) - 1 },
+    (_, i) => i + 1,
+  );
+  const rest = await runWithConcurrency(others, FEED_CONCURRENCY, readPage);
+  return [first, ...rest].flatMap((data) => data?.bills ?? []);
 }
 
 /**

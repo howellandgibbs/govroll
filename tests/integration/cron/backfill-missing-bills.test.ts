@@ -20,6 +20,8 @@ interface OfficialBill {
   sponsors?: { bioguideId: string; fullName: string }[];
   cosponsors?: { count: number };
   policyArea?: { name: string };
+  /** What its introduced text says, once that's published. */
+  text?: string;
 }
 
 const REFERRED = {
@@ -28,10 +30,14 @@ const REFERRED = {
   type: "IntroReferral",
 };
 
+/** An answer withRetry doesn't wait to try again after. */
+const refusal = (status: number) =>
+  HttpResponse.json({}, { status, headers: { "Retry-After": "3600" } });
+
 /** Congress.gov listing these bills, keyed "119/hr/7". A number it doesn't list
  *  is a 404. Returns the bills it was asked for. */
-function congressLists(bills: Record<string, OfficialBill>): string[] {
-  const asked: string[] = [];
+function congressLists(bills: Record<string, OfficialBill>): Set<string> {
+  const asked = new Set<string>();
   const base = "https://api.congress.gov/v3/bill/:congress/:type";
   server.use(
     http.get(base, ({ params }) => {
@@ -45,10 +51,10 @@ function congressLists(bills: Record<string, OfficialBill>): string[] {
     }),
     http.get(`${base}/:number`, ({ params }) => {
       const key = `${params.congress}/${params.type}/${params.number}`;
-      asked.push(key);
+      asked.add(key);
       const bill = bills[key];
       if (!bill) return HttpResponse.json({}, { status: 404 });
-      const { actions = [REFERRED], ...record } = bill;
+      const { actions = [REFERRED], text: _, ...record } = bill;
       const latest = actions.at(-1);
       return HttpResponse.json({
         bill: {
@@ -70,6 +76,44 @@ function congressLists(bills: Record<string, OfficialBill>): string[] {
             ?.actions ?? [REFERRED]),
         ].reverse(),
       }),
+    ),
+    http.get(`${base}/:number/text`, ({ params }) => {
+      const { congress, type, number } = params;
+      const file = `BILLS-${congress}${type}${number}ih.xml`;
+      return HttpResponse.json({
+        textVersions: bills[`${congress}/${type}/${number}`]?.text
+          ? [
+              {
+                type: "Introduced in House",
+                date: "2025-03-03T05:00:00Z",
+                formats: [
+                  {
+                    type: "Formatted XML",
+                    url: `https://www.congress.gov/${congress}/bills/${type}${number}/${file}`,
+                  },
+                ],
+              },
+            ]
+          : [],
+      });
+    }),
+    http.get(
+      "https://www.govinfo.gov/content/pkg/:package/xml/:file",
+      ({ params }) => {
+        const [, congress, type, number] =
+          /^BILLS-(\d+)([a-z]+)(\d+)ih$/.exec(`${params.package}`) ?? [];
+        const text = bills[`${congress}/${type}/${number}`]?.text;
+        return text
+          ? HttpResponse.text(
+              `<?xml version="1.0"?><bill><legis-body><section id="s1"><enum>1.</enum><header>Short title</header><text>${text}</text></section></legis-body></bill>`,
+            )
+          : new HttpResponse(null, { status: 404 });
+      },
+    ),
+    ...["titles", "summaries", "cosponsors"].map((list) =>
+      http.get(`${base}/:number/${list}`, () =>
+        HttpResponse.json({ [list]: [] }),
+      ),
     ),
   );
   return asked;
@@ -135,7 +179,7 @@ describe("GET /api/cron/backfill-missing-bills", () => {
       "senate_bill-2-119",
     ]);
     // It only looks up what we don't have.
-    expect(asked.sort()).toEqual([
+    expect([...asked].sort()).toEqual([
       "119/hconres/1",
       "119/hr/2",
       "119/hr/3",
@@ -190,6 +234,25 @@ describe("GET /api/cron/backfill-missing-bills", () => {
     expect(bill.actions).toHaveLength(2);
     // Read, so backfill-bill-actions needn't.
     expect(bill.lastActionRefreshAt).not.toBeNull();
+  });
+
+  it("brings in the text as well, if it's out", async () => {
+    congressLists({
+      "119/hr/1": {
+        text: "This Act may be cited as the Light in Every Library Act of 2025, or as the Lamp Act.",
+      },
+      "119/hr/2": {},
+    });
+
+    await run();
+    const read = await getTestPrisma().bill.findMany({
+      select: { fullText: true, textFetchAttemptedAt: true },
+      orderBy: { billId: "asc" },
+    });
+    expect(read[0].fullText).toContain("or as the Lamp Act.");
+    expect(read[1].fullText).toBeNull();
+    // Neither is in backfill-bill-text's way as a bill it has never tried.
+    expect(read.every((b) => b.textFetchAttemptedAt !== null)).toBe(true);
   });
 
   it("doesn't import a number set aside for a party's leaders", async () => {
@@ -265,29 +328,50 @@ describe("GET /api/cron/backfill-missing-bills", () => {
       "119/hr/4": { introducedDate: undefined },
     });
     server.use(
-      http.get("https://api.congress.gov/v3/bill/119/hr/2", () =>
-        // Retry-After keeps withRetry from waiting to try again.
-        HttpResponse.json(
-          {},
-          { status: 500, headers: { "Retry-After": "60" } },
-        ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/2", () => refusal(500)),
+      // Stored without its history, it would say "introduced" whatever it did.
+      http.get("https://api.congress.gov/v3/bill/119/hr/3/actions", () =>
+        refusal(500),
       ),
     );
 
     const result = await run();
     expect(result).toMatchObject({
-      created: 2,
-      stillMissing: 2,
+      created: 1,
+      stillMissing: 3,
     });
     expect(result.examples.sort()).toEqual([
       "house_bill-2-119",
+      "house_bill-3-119",
       "house_bill-4-119",
     ]);
     expect(result.errors.sort()).toEqual([
       "house_bill-2-119: Request failed with status code 500",
+      "house_bill-3-119: Congress.gov didn't give the actions of house_bill-3-119",
       "house_bill-4-119: Congress.gov gives no introduction date for house_bill-4-119",
     ]);
-    expect(await billIds()).toEqual(["house_bill-1-119", "house_bill-3-119"]);
+    expect(await billIds()).toEqual(["house_bill-1-119"]);
+  });
+
+  it("isn't fooled by a list that comes back too short", async () => {
+    congressLists({ "119/hr/1": {}, "119/hr/2": {}, "119/hr/3": {} });
+    await run();
+    await getTestPrisma().bill.delete({
+      where: { billId: "house_bill-2-119" },
+    });
+
+    at("2026-12-29T20:00:00Z");
+    server.use(
+      http.get("https://api.congress.gov/v3/bill/119/hr", () =>
+        HttpResponse.json({ bills: [], pagination: { count: 0 } }),
+      ),
+      http.get("https://api.congress.gov/v3/bill/119/hr/2", () => refusal(500)),
+    );
+    expect(await run()).toMatchObject({
+      stillMissing: 1,
+      examples: ["house_bill-2-119"],
+    });
+    expect(await completeAt()).toEqual(new Date("2026-12-29T14:00:00Z"));
   });
 
   it("stops when Congress.gov's hourly quota runs out", async () => {
@@ -300,10 +384,7 @@ describe("GET /api/cron/backfill-missing-bills", () => {
     server.use(
       http.get("https://api.congress.gov/v3/bill/119/hr/:number", () => {
         refused++;
-        return HttpResponse.json(
-          {},
-          { status: 429, headers: { "Retry-After": "3600" } },
-        );
+        return refusal(429);
       }),
     );
 
@@ -345,12 +426,7 @@ describe("GET /api/cron/backfill-missing-bills", () => {
     await run();
     at("2026-12-29T20:00:00Z");
     server.use(
-      http.get("https://api.congress.gov/v3/bill/119/s", () =>
-        HttpResponse.json(
-          {},
-          { status: 503, headers: { "Retry-After": "60" } },
-        ),
-      ),
+      http.get("https://api.congress.gov/v3/bill/119/s", () => refusal(503)),
     );
 
     expect(await run()).toMatchObject({

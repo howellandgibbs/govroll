@@ -8,17 +8,18 @@ import { reportError } from "@/lib/error-reporting";
  * GET /api/cron/backfill-missing-bills
  *
  * Compares the bill numbers we have with Congress.gov's lists and imports the
- * bills we lack (see lib/missing-bills), up to `limit` a run, at two requests
+ * bills we lack (see lib/missing-bills), up to `limit` a run, at eight requests
  * each. What a run can't bring in isn't an error here: ingest-health alerts if
  * bills are still missing two days on.
  *
  * Protected by CRON_SECRET. Idempotent and self-resuming.
  */
 
-export const maxDuration = 60;
-// The run ends here, whatever is in flight: backfill-bill-text, which shares
-// its tick, takes about this long, so the time costs little.
-const DEADLINE_MS = 50_000;
+export const maxDuration = 300;
+// No bill is imported after this. One that just was still gets its text, which
+// can take over a minute when Congress.gov is slow, and the tick answers at
+// 285 seconds. With nothing missing a run takes a few seconds.
+const DEADLINE_MS = 180_000;
 
 export async function GET(request: Request) {
   const expected = process.env.CRON_SECRET;
