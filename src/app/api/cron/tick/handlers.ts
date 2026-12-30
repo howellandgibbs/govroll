@@ -7,6 +7,7 @@ import type { CronHandler } from "@/lib/cron-tick";
 import { GET as backfillBillActions } from "../backfill-bill-actions/route";
 import { GET as backfillBillText } from "../backfill-bill-text/route";
 import { GET as backfillCosponsors } from "../backfill-cosponsors/route";
+import { GET as backfillMissingBills } from "../backfill-missing-bills/route";
 import { GET as cleanupExpiredCache } from "../cleanup-expired-cache/route";
 import { GET as computeCongressStatus } from "../compute-congress-status/route";
 import { GET as computeMomentum } from "../compute-momentum/route";
@@ -21,6 +22,7 @@ export const CRON_HANDLERS: Readonly<Record<string, CronHandler>> = {
   "backfill-bill-actions": backfillBillActions,
   "backfill-bill-text": backfillBillText,
   "backfill-cosponsors": backfillCosponsors,
+  "backfill-missing-bills": backfillMissingBills,
   "cleanup-expired-cache": cleanupExpiredCache,
   "compute-congress-status": computeCongressStatus,
   "compute-momentum": computeMomentum,

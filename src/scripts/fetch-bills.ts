@@ -1,12 +1,19 @@
 import "dotenv/config";
+import type { Prisma } from "../generated/prisma/client";
+import { readBillHistory } from "../lib/bill-events";
 import {
+  fetchBillActions,
   fetchBillRecord,
   fetchCongressBillsByUpdate,
   isQuotaError,
   isTransientCongressError,
+  sponsorColumns,
+  type CongressAction,
   type CongressListBill,
 } from "../lib/congress-api";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
+import { reconcileStatus } from "../lib/reconcile-bill-status";
+import { followedCongresses } from "../lib/stale-bill-content";
 import dayjs, { type Dayjs } from "dayjs";
 
 const prisma = createStandalonePrisma();
@@ -56,6 +63,11 @@ const GOVTRACK_TO_API_BILL_TYPE: Record<string, string> = {
   house_resolution: "hres",
   senate_resolution: "sres",
 };
+
+/** How Congress.gov titles a number set aside for a party's leaders to use later:
+ *  "Reserved for the Speaker.", "Reserved for the Minority Leader." It lists the
+ *  number like any bill, but there's no bill until somebody introduces one. */
+const RESERVED_TITLE = /^reserved for the /i;
 
 export interface FetchBillsResult {
   processed: number;
@@ -164,7 +176,7 @@ export async function fetchBillsFunction(
 
       let bills: CongressListBill[];
       try {
-        bills = await fetchCongressBillsByUpdate({
+        bills = await fetchWindow({
           fromDateTime: toCongressIso(windowStart),
           toDateTime: toCongressIso(windowEnd),
           signal: controller.signal,
@@ -253,6 +265,35 @@ export async function fetchBillsFunction(
   };
 }
 
+/**
+ * The bills Congress.gov changed in a window.
+ *
+ * Now and then it re-stamps much of its archive at once: 20,295 bills on the
+ * morning of Aug 10 2026, 28,719 on the evening of Sep 8. That's more than a run
+ * can read. We used to take the first 5,000 and move on, which left out bills of
+ * this Congress that we didn't have. Its share is small (563 and 895), so when a
+ * window is too big, read only the Congresses we follow.
+ *
+ * Should one of those ever have more than 5,000 by itself, the rest are passed
+ * over: a run that can't finish a window holds up every bill after it. Any we
+ * don't have, backfill-missing-bills brings in.
+ */
+async function fetchWindow(window: {
+  fromDateTime: string;
+  toDateTime: string;
+  signal: AbortSignal;
+}): Promise<CongressListBill[]> {
+  const everything = await fetchCongressBillsByUpdate(window);
+  if (everything) return everything;
+
+  const followed: CongressListBill[] = [];
+  for (const congress of followedCongresses()) {
+    const bills = await fetchCongressBillsByUpdate({ ...window, congress });
+    followed.push(...(bills ?? []));
+  }
+  return followed;
+}
+
 function toCongressIso(d: Dayjs): string {
   // Congress.gov's `/bill` endpoint wants "YYYY-MM-DDTHH:mm:ssZ".
   // dayjs.toISOString() includes milliseconds, which the endpoint silently
@@ -288,9 +329,71 @@ export async function fetchSpecificBills(
   return errors;
 }
 
+/**
+ * Create a bill we lack from its own record, sponsor and action history
+ * included. The change feed's way of creating one calls every bill "introduced",
+ * which is wrong for a bill that moved before we found it.
+ *
+ * Returns "unlisted" when Congress.gov has no such bill yet. Throws if it
+ * couldn't say, or if the bill couldn't be stored.
+ */
+export async function importBill(
+  billId: string,
+  signal?: AbortSignal,
+): Promise<"created" | "reserved" | "unlisted"> {
+  const bill = await buildListBillFromBillId(billId, signal);
+  if (!bill) return "unlisted";
+  if (RESERVED_TITLE.test(bill.title)) return "reserved";
+
+  const actions = await fetchBillActions(
+    bill.congress,
+    bill.type.toLowerCase(),
+    Number(bill.number),
+    signal,
+  );
+  // Without them, a bill that has passed would say it was only introduced.
+  if (!actions) {
+    throw new Error(`Congress.gov didn't give the actions of ${billId}`);
+  }
+  await createBill(bill, bill.introducedDate, {
+    ...sponsorColumns(bill),
+    ...historyColumns(bill.type, actions),
+  });
+  return "created";
+}
+
+function historyColumns(type: string, actions: CongressAction[]) {
+  const billType = CONGRESS_TYPE_TO_GOVTRACK[type];
+  return {
+    currentStatus:
+      reconcileStatus(
+        "introduced",
+        billType,
+        readBillHistory(billType, actions),
+      ) ?? "introduced",
+    lastActionRefreshAt: new Date(),
+    actions: {
+      createMany: {
+        data: actions
+          .filter((a) => a.actionDate && a.text)
+          .map((a) => ({
+            actionDate: new Date(a.actionDate),
+            chamber: a.chamber,
+            text: a.text,
+            actionType: a.type,
+          })),
+        // Congress.gov sometimes lists an action twice.
+        skipDuplicates: true,
+      },
+    },
+  };
+}
+
+/** The bill's own record, or null if Congress.gov has no such bill. */
 async function buildListBillFromBillId(
   billId: string,
-): Promise<CongressListBill | null> {
+  signal?: AbortSignal,
+): Promise<(CongressListBill & { introducedDate: string }) | null> {
   const parts = billId.split("-");
   if (parts.length < 3) return null;
   const [govTrackType, numberStr, congressStr] = parts;
@@ -299,9 +402,12 @@ async function buildListBillFromBillId(
   const congress = parseInt(congressStr, 10);
   if (!apiBillType || !number || !congress) return null;
 
-  const bill = await fetchBillRecord(congress, apiBillType, number);
-  if (!bill?.introducedDate) return null;
+  const bill = await fetchBillRecord(congress, apiBillType, number, signal);
+  if (!bill) return null;
   const { introducedDate } = bill;
+  if (!introducedDate) {
+    throw new Error(`Congress.gov gives no introduction date for ${billId}`);
+  }
 
   const congressType = Object.entries(CONGRESS_TYPE_TO_GOVTRACK).find(
     ([, v]) => v === govTrackType,
@@ -312,6 +418,7 @@ async function buildListBillFromBillId(
   // be the real one: only this script writes titles, and the change feed won't
   // bring back a bill of an earlier Congress.
   return {
+    ...bill,
     congress,
     number: numberStr,
     type: congressType,
@@ -404,6 +511,8 @@ async function upsertBillFromList(
     return "updated";
   }
 
+  if (RESERVED_TITLE.test(listBill.title)) return "skipped";
+
   // CREATE — list endpoint omits introducedDate. One extra detail call per
   // truly-new bill (chunked at UPSERT_CONCURRENCY so we don't burst the API).
   let { introducedDate: introducedDateStr } = listBill;
@@ -427,33 +536,8 @@ async function upsertBillFromList(
   }
   if (!introducedDateStr) return "skipped";
 
-  const introducedDate = new Date(introducedDateStr);
-  const chamber =
-    listBill.originChamberCode === "H"
-      ? "house"
-      : listBill.originChamberCode === "S"
-        ? "senate"
-        : null;
-  const link = `https://www.congress.gov/bill/${listBill.congress}th-congress/${govTrackType.replace(/_/g, "-")}/${number}`;
-
   try {
-    await prisma.bill.create({
-      data: {
-        billId,
-        title: listBill.title,
-        date: introducedDate,
-        billType: govTrackType,
-        currentChamber: chamber,
-        currentStatus: "introduced",
-        currentStatusDate: latestActionDate ?? introducedDate,
-        introducedDate,
-        link,
-        latestActionText: listBill.latestAction?.text ?? null,
-        latestActionDate,
-        congressUpdatedAt: parseFeedDate(listBill.updateDate),
-        congressNumber: listBill.congress,
-      },
-    });
+    await createBill(listBill, introducedDateStr);
     return "created";
   } catch (error) {
     // Lose the race against a concurrent create? Treat as update so the
@@ -473,6 +557,45 @@ async function upsertBillFromList(
     console.error(`Error creating bill ${billId}:`, msg);
     return "skipped";
   }
+}
+
+/** Store a bill we don't have. `more` is what's known beyond the list's row. */
+async function createBill(
+  listBill: CongressListBill,
+  introducedOn: string,
+  more: Partial<Prisma.BillCreateInput> = {},
+): Promise<void> {
+  const billType = CONGRESS_TYPE_TO_GOVTRACK[listBill.type.toUpperCase()];
+  const number = parseInt(listBill.number, 10);
+  const introducedDate = new Date(introducedOn);
+  const latestActionDate = listBill.latestAction?.actionDate
+    ? new Date(listBill.latestAction.actionDate)
+    : null;
+  const chamber =
+    listBill.originChamberCode === "H"
+      ? "house"
+      : listBill.originChamberCode === "S"
+        ? "senate"
+        : null;
+
+  await prisma.bill.create({
+    data: {
+      billId: `${billType}-${number}-${listBill.congress}`,
+      title: listBill.title,
+      date: introducedDate,
+      billType,
+      currentChamber: chamber,
+      currentStatus: "introduced",
+      currentStatusDate: latestActionDate ?? introducedDate,
+      introducedDate,
+      link: `https://www.congress.gov/bill/${listBill.congress}th-congress/${billType.replace(/_/g, "-")}/${number}`,
+      latestActionText: listBill.latestAction?.text ?? null,
+      latestActionDate,
+      congressUpdatedAt: parseFeedDate(listBill.updateDate),
+      congressNumber: listBill.congress,
+      ...more,
+    },
+  });
 }
 
 // CLI invocation

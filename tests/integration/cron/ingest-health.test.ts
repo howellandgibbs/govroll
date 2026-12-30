@@ -567,4 +567,44 @@ describe("GET /api/cron/ingest-health", () => {
       expect(body.healthy).toBe(true);
     });
   });
+
+  describe("bills we don't have", () => {
+    const seedLastComplete = (hoursAgo: number) =>
+      getTestPrisma().ingestCursor.create({
+        data: {
+          key: "backfill-missing-bills",
+          cursor: new Date(Date.now() - hoursAgo * 3_600_000),
+        },
+      });
+
+    it("flags some that have been missing for over two days", async () => {
+      await seedFreshCursors();
+      await seedLastComplete(50);
+      // The job itself is well: it runs, and still can't get them.
+      await getTestPrisma().cronJob.create({
+        data: {
+          name: "backfill-missing-bills",
+          lastStartedAt: new Date(),
+          lastSuccessAt: new Date(),
+          lastStatus: "ok",
+          lastResponse:
+            '{"stillMissing":2,"examples":["senate_bill-1241-119"]}',
+        },
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(false);
+      expect(body.breaches).toHaveLength(1);
+      expect(body.breaches[0].pipeline).toBe("missing-bills");
+      expect(body.breaches[0].detail).toContain("senate_bill-1241-119");
+    });
+
+    it("gives the job two days to bring them in", async () => {
+      await seedFreshCursors();
+      await seedLastComplete(40);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.healthy).toBe(true);
+    });
+  });
 });

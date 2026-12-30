@@ -13,6 +13,7 @@ import {
   evaluateBillStatusLag,
   evaluateUnreadActions,
   evaluateBillContentLag,
+  evaluateMissingBills,
   CONTENT_LAG_LOOKBACK_DAYS,
   CURSOR_STALE_HOURS,
   BACKFILL_STALE_HOURS,
@@ -29,6 +30,7 @@ import {
   type PassageVoteSignal,
   type UnreadActionSignal,
 } from "@/lib/ingest-health";
+import { MISSING_BILLS } from "@/lib/missing-bills";
 import { STATUS_RULES } from "@/lib/recheck-bill-statuses";
 import {
   LATEST_ACTION_UNREAD,
@@ -62,8 +64,8 @@ const NAMES_ROLL_CALL = [
  * CronJob row, plus the fleet's month-to-date Cloud Run time) and the outcome
  * the pipeline exists for: a bill whose chamber passed it in a recorded vote
  * still showing an earlier status a day later, a bill whose latest action we
- * haven't read, or a bill that moved still showing the title, summary and text
- * we read before it did.
+ * haven't read, a bill that moved still showing the title, summary and text we
+ * read before it did, or a bill Congress.gov lists that we don't have.
  *
  * Emits at most one alert per run while a breach persists (reportError dedupes
  * within 5 min and rate-limits to 10/hr), so a genuine multi-hour outage nags
@@ -108,7 +110,7 @@ export async function GET(request: Request) {
       unreadActions,
       movedBills,
     ] = await Promise.all([
-      prisma.ingestCursor.findMany({ select: { key: true, updatedAt: true } }),
+      prisma.ingestCursor.findMany(),
       prisma.bill.aggregate({ _max: { lastMetadataRefreshAt: true } }),
       // The refresh-metadata cron's exact eligibility gap. shortText is null for
       // most bills (CRS summarizes few), so this is ~always > 0 — which makes
@@ -300,6 +302,11 @@ export async function GET(request: Request) {
         now,
         movedBills,
         updatedByKey.get(STATUS_RULES) ?? null,
+      ),
+      ...evaluateMissingBills(
+        now,
+        cursorRows.find((r) => r.key === MISSING_BILLS)?.cursor ?? null,
+        cronByName.get(MISSING_BILLS)?.lastResponse ?? null,
       ),
     ];
 

@@ -384,6 +384,35 @@ describe("GET /api/cron/backfill-bill-text", () => {
       60_000,
     );
 
+    it("takes the texts Congress.gov lists from GovInfo, and only those", async () => {
+      const { id } = await seedIntroducedCopy();
+      mockRewrittenBill();
+      const asked: string[] = [];
+      server.use(
+        http.get("https://www.congress.gov/*", () =>
+          HttpResponse.json({}, { status: 429 }),
+        ),
+        http.all(
+          "https://www.govinfo.gov/content/pkg/:pkg/*",
+          ({ request, params }) => {
+            asked.push(`${request.method} ${params.pkg}`);
+            return HttpResponse.text(
+              `<bill><legis-body><section id="s1"><enum>1.</enum><header>Short title</header><text>${`The text of ${params.pkg}. `.repeat(10)}</text></section></legis-body></bill>`,
+            );
+          },
+        ),
+      );
+
+      await invokeCron(GET);
+
+      expect((await reload(id)).fullText).toContain("BILLS-119hr185enr");
+      // Not the introduced text, which it has.
+      expect(asked.sort()).toEqual([
+        "GET BILLS-119hr185eh",
+        "GET BILLS-119hr185enr",
+      ]);
+    });
+
     it("asks again when a listed text won't download", async () => {
       const { id } = await seedIntroducedCopy();
       mockRewrittenBill();

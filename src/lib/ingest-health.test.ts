@@ -9,10 +9,12 @@ import {
   evaluateCronBudget,
   evaluateCronJobs,
   evaluateIngestHealth,
+  evaluateMissingBills,
   evaluateScheduler,
   evaluateRollCalls,
   evaluateUnreadActions,
   jobStaleLimitHours,
+  MISSING_BILLS_LIMIT_HOURS,
   rollCallPassed,
   rollCallNumberIn,
   type BillContentSignal,
@@ -833,5 +835,30 @@ describe("evaluateBillContentLag", () => {
     expect(breaches[0].detail).toMatch(/^7 bills .*: house_bill-6-119 /);
     expect(breaches[0].detail).toContain("+2 more");
     expect(breaches[0].detail).not.toContain("house_bill-1-119");
+  });
+});
+
+describe("evaluateMissingBills", () => {
+  const LAST_RUN =
+    '{"ok":true,"stillMissing":1,"examples":["house_bill-945-119"]}';
+
+  it("flags a gap that has stayed open, and says what the last run found", () => {
+    const breaches = evaluateMissingBills(NOW, hoursAgo(49), LAST_RUN);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("missing-bills");
+    expect(breaches[0].detail).toMatch(/^for 49\.0h .*\(limit 48h\)/);
+    expect(breaches[0].detail).toContain("house_bill-945-119");
+  });
+
+  it("gives the job time to import what it finds", () => {
+    expect(evaluateMissingBills(NOW, hoursAgo(48), LAST_RUN)).toEqual([]);
+    const job = CRON_JOBS.find((j) => j.name === "backfill-missing-bills")!;
+    expect(MISSING_BILLS_LIMIT_HOURS).toBeGreaterThanOrEqual(
+      (8 * job.everyMinutes) / 60,
+    );
+  });
+
+  it("waits for the job's first run", () => {
+    expect(evaluateMissingBills(NOW, null, null)).toEqual([]);
   });
 });

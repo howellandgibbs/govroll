@@ -151,6 +151,7 @@ Supabase `pg_cron` calls `/api/cron/tick` every 5 minutes (job `govroll-tick`, s
 | `/api/cron/fetch-bills`             | every 3h                  | New bills since our latest                     |
 | `/api/cron/backfill-cosponsors`     | every 3h                  | Individual cosponsor rows                      |
 | `/api/cron/refresh-bill-metadata`   | every 4h, 55 s deadline   | Sponsor / policyArea / CRS summary refresh     |
+| `/api/cron/backfill-missing-bills`  | every 6h, 180 s deadline  | Imports bills Congress.gov lists and we lack   |
 | `/api/cron/cleanup-expired-cache`   | daily 03:00 UTC           | Sweeps expired AiResponseCache rows            |
 | `/api/cron/embed-large-bills`       | not scheduled (manual)    | Chat RAG embeddings for large bills            |
 
