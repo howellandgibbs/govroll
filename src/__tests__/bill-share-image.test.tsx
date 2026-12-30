@@ -98,6 +98,29 @@ describe("the image a shared bill link shows", () => {
     expect(count(html, FADED)).toBe(0);
   });
 
+  it("gives a constitutional amendment five stops, none the President's", async () => {
+    // H.J.Res. 222.
+    const html = await card({
+      billId: "house_joint_resolution-222-119",
+      billType: "house_joint_resolution",
+      title:
+        "Proposing an amendment to the Constitution of the United States to prohibit any person who has citizenship of a country other than the United States from serving as a Representative or Senator in Congress.",
+      currentStatus: "introduced",
+      latestActionDate: new Date("2026-11-17"),
+      actions: [
+        {
+          actionDate: new Date("2026-11-17"),
+          chamber: null,
+          text: "Introduced in House",
+          actionType: "IntroReferral",
+        },
+      ],
+    });
+    expect(count(html, SAPPHIRE)).toBe(0);
+    expect(count(html, GOLD)).toBe(1);
+    expect(count(html, RING)).toBe(4);
+  });
+
   it("draws no route for an older bill whose log we don't have", async () => {
     const html = await card({
       billId: "house_bill-767-110",

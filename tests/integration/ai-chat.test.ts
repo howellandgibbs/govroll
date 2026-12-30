@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { buildBillChatSystemPrompt, streamBillChatResponse } from "@/lib/ai";
 import { POST } from "@/app/api/ai/chat/route";
@@ -52,7 +52,17 @@ async function promptFor(billId: number, mentionedRepBioguideId?: string) {
 }
 
 beforeEach(async () => {
+  // A day the 119th Congress was sitting. These are its bills, and what the AI is
+  // told about them changes once it ends. The database needs real timers, so only
+  // the date is fixed.
+  vi.useFakeTimers({
+    now: new Date("2026-12-29T18:00:00Z"),
+    toFake: ["Date"],
+  });
   await getTestPrisma().profile.create({ data: { id: "visitor" } });
+});
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("what the AI is told about a bill", () => {
@@ -103,6 +113,25 @@ describe("what the AI is told about a bill", () => {
       "Rep. Jane Doe (D-OH-3) voted Yes to set it aside (table), not on the bill itself, in the House on 2025-12-11 (roll call #322).",
     );
     expect(prompt).toContain("Current status: Tabled in the House.");
+  });
+
+  it("sends a constitutional amendment to the states, not the President", async () => {
+    // H.J.Res. 222 of the 119th.
+    const { id } = await seedBill({
+      billType: "house_joint_resolution",
+      title:
+        "Proposing an amendment to the Constitution of the United States to prohibit any person who has citizenship of a country other than the United States from serving as a Representative or Senator in Congress.",
+      currentStatus: "introduced",
+    });
+
+    const prompt = await promptFor(id);
+    expect(prompt).toContain(
+      "Current status: Introduced in the House. This proposed constitutional amendment has been filed",
+    );
+    expect(prompt).toContain(
+      "then ratification by 38 of the 50 states, to become part of the Constitution. It doesn't go to the President.",
+    );
+    expect(prompt).not.toContain("signed by the President");
   });
 
   it("gives cosponsors the right titles, and only the newest actions", async () => {

@@ -383,8 +383,11 @@ function PassedNotice({ passage }: { passage: ChamberPassage }) {
   }
 }
 
+const TWO_THIRDS =
+  "A proposed constitutional amendment needs two-thirds of the vote.";
+
 function RejectionNotice({ passage }: { passage: ChamberPassage }) {
-  const { count, ended, rejectionReason: reason } = passage;
+  const { amendment, count, ended, rejectionReason: reason } = passage;
   const chamber = chamberLabel(passage.chamber);
   const isProcedural =
     reason === "cloture" || reason === "tabled" || reason === "postponed";
@@ -411,8 +414,16 @@ function RejectionNotice({ passage }: { passage: ChamberPassage }) {
       return (
         <Notice
           headline={`The House voted on this bill under suspension of the rules and it didn’t pass${countSuffix(passage)}.`}
-          detail={`That fast track takes two-thirds of the vote.${
-            ended ? "" : " The House can still take it up the usual way."
+          detail={`${
+            amendment
+              ? TWO_THIRDS
+              : "That fast track takes two-thirds of the vote."
+          }${
+            ended
+              ? ""
+              : amendment
+                ? " The House could vote on it again, but it would need two-thirds then too."
+                : " The House can still take it up the usual way."
           }${missing}`}
           learnMore={HOW_CONGRESS_VOTES}
         />
@@ -451,7 +462,7 @@ function RejectionNotice({ passage }: { passage: ChamberPassage }) {
       return (
         <Notice
           headline={`The ${chamber} voted on this bill and it didn’t pass${countSuffix(passage)}.`}
-          detail={missing}
+          detail={`${amendment ? TWO_THIRDS : ""}${missing}`}
         />
       );
   }

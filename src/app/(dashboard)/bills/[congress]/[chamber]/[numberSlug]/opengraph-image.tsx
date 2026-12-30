@@ -166,7 +166,7 @@ export default async function OgImage({ params }: { params: Params }) {
     ? `${identifier} · ${formatOrdinal(bill.congressNumber)} Congress`
     : identifier;
   const stage = getBillStage(bill, bill.actions, []);
-  const dots = routeDots(bill.billType, stage);
+  const dots = routeDots(bill, stage);
 
   return new ImageResponse(
     <div

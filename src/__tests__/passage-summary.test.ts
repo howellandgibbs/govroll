@@ -15,13 +15,13 @@ const DURING_THE_119TH = new Date("2026-12-28T12:00:00Z");
 
 /** With no `actions`, the stored status is all there is to go on. */
 function summarize(
-  bill: { billType: string; currentStatus: string },
+  bill: { billType: string; currentStatus: string; title?: string },
   rollCalls: Parameters<typeof summarizeChamberPassage>[2],
   actions: Actions = [],
   { congressNumber = 119, now = DURING_THE_119TH } = {},
 ) {
   return summarizeChamberPassage(
-    { ...bill, congressNumber, latestActionDate: null },
+    { title: "A bill", ...bill, congressNumber, latestActionDate: null },
     actions,
     rollCalls,
     now,
@@ -318,6 +318,27 @@ describe("summarizeChamberPassage", () => {
     expect(house?.status).toBe("rejected");
     expect(house?.rejectionReason).toBe("suspension");
     expect(out.find((c) => c.chamber === "senate")).toBeUndefined();
+  });
+
+  it("marks an amendment, which needs two-thirds in any vote to pass it", () => {
+    // H.J.Res. 139 of the 119th.
+    const lost = {
+      billType: "house_joint_resolution",
+      currentStatus: "prov_kill_suspensionfailed",
+    };
+    const votes = {
+      house: { passage: 1, procedural: 0 },
+      senate: { passage: 0, procedural: 0 },
+    };
+    const title =
+      "Proposing an amendment to the Constitution of the United States requiring a balanced budget for the Federal Government.";
+    const rejected = { status: "rejected", rejectionReason: "suspension" };
+    expect(summarize({ ...lost, title }, votes)).toMatchObject([
+      { ...rejected, amendment: true },
+    ]);
+    expect(summarize(lost, votes)).toMatchObject([
+      { ...rejected, amendment: false },
+    ]);
   });
 
   it("takes a passage from the log when the stored status is behind", () => {
