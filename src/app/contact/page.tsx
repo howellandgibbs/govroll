@@ -1,11 +1,12 @@
 import Link from "next/link";
-import type { Metadata } from "next";
+import { pageMetadata } from "@/lib/page-metadata";
 
-export const metadata: Metadata = {
+export const metadata = pageMetadata({
+  path: "/contact",
   title: "Contact — Govroll",
   description:
     "Report a bug, send feedback, or get in touch with the Govroll team.",
-};
+});
 
 export default function ContactPage() {
   return (

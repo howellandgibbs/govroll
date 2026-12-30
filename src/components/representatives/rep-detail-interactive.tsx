@@ -9,10 +9,13 @@ import { RepKeyVotes } from "./rep-key-votes";
 
 interface RepDetailInteractiveProps {
   bioguideId: string;
+  /** As the page's heading has it: see memberName(). */
+  repName: string;
 }
 
 export function RepDetailInteractive({
   bioguideId,
+  repName,
 }: RepDetailInteractiveProps) {
   const [data, setData] = useState<RepresentativeDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -61,8 +64,6 @@ export function RepDetailInteractive({
     );
   }
 
-  const repName = `${data.representative.firstName} ${data.representative.lastName}`;
-
   return (
     <div className="space-y-8">
       {/* Quick stats — the "report card" at a glance */}
@@ -72,10 +73,7 @@ export function RepDetailInteractive({
       />
 
       {/* Key votes — what matters most to a casual visitor */}
-      <RepKeyVotes
-        keyVotes={data.keyVotes}
-        repFirstName={data.representative.firstName}
-      />
+      <RepKeyVotes keyVotes={data.keyVotes} repName={repName} />
 
       {/* Alignment — personalized for logged-in users, CTA for logged-out */}
       <AlignmentScore

@@ -80,6 +80,9 @@ export interface RepresentativeInfo {
   slug: string | null;
   firstName: string;
   lastName: string;
+  /** Not for showing on their own: see memberName(). */
+  nickname?: string | null;
+  officialName?: string | null;
   state: string;
   district: string | null;
   party: string;
@@ -111,6 +114,7 @@ export interface RepCosponsorship {
 }
 
 export interface RepresentativeWithVote extends RepresentativeInfo {
+  /** The one to show: see memberName(). */
   name: string;
   vote: string;
   /** Raw GovTrack vote category: "passage", "passage_suspension",

@@ -3,6 +3,7 @@ import { HydrationBoundary, dehydrate } from "@tanstack/react-query";
 import { BillListClient } from "@/components/bills/bill-list-client";
 import { RepresentativesDashboard } from "@/components/representatives-dashboard";
 import { SystemBanner } from "@/components/system-banner";
+import { pageMetadata } from "@/lib/page-metadata";
 import { getServerQueryClient } from "@/lib/query-client";
 import { fetchBillsPage } from "@/lib/queries/bills";
 import {
@@ -13,10 +14,11 @@ import {
 } from "@/lib/queries/bills-client";
 import type { BillsQueryResult } from "@/lib/queries/bills";
 
-export const metadata = {
+export const metadata = pageMetadata({
+  path: "/bills",
   title: "Bills — Govroll",
   description: "Browse current government bills, filter by chamber and status.",
-};
+});
 
 type SearchParams = Record<string, string | string[] | undefined>;
 

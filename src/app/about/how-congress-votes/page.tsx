@@ -1,11 +1,12 @@
 import Link from "next/link";
-import type { Metadata } from "next";
+import { pageMetadata } from "@/lib/page-metadata";
 
-export const metadata: Metadata = {
+export const metadata = pageMetadata({
+  path: "/about/how-congress-votes",
   title: "How Congress Votes — Govroll",
   description:
     "Not every bill gets a recorded roll-call vote. A plain-English guide to voice votes, unanimous consent, and suspension of the rules — and what it means when your representative's vote isn't listed.",
-};
+});
 
 export default function HowCongressVotesPage() {
   return (

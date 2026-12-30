@@ -184,6 +184,148 @@ describe("GET /api/cron/fetch-representatives", () => {
     });
   });
 
+  it("saves what members go by, and their name as Congress lists it", async () => {
+    const seat = { type: "rep", state: "TX" } as const;
+    const padilla = legislator({
+      bioguide: "P000145",
+      first: "Alejandro",
+      last: "Padilla",
+      nickname: "Alex",
+      official: "Alex Padilla",
+      type: "sen",
+      state: "CA",
+    });
+    const collins = legislator({
+      bioguide: "C001035",
+      first: "Susan",
+      last: "Collins",
+      official: "Susan M. Collins",
+      type: "sen",
+      state: "ME",
+    });
+    // Three whose first name in the file is, has or lacks the short one.
+    const crane = legislator({
+      bioguide: "C001132",
+      first: "Eli",
+      last: "Crane",
+      official: "Elijah Crane",
+      ...seat,
+    });
+    const moylan = legislator({
+      bioguide: "M001219",
+      first: "James (Jim)",
+      last: "Moylan",
+      official: "James C. Moylan",
+      ...seat,
+    });
+    const franklin = legislator({
+      bioguide: "F000472",
+      first: "C.",
+      last: "Franklin",
+      official: "Scott Franklin",
+      ...seat,
+    });
+    // Everybody but Franklin was stored before we kept these names.
+    const before = { nickname: null, officialName: null };
+    await store(padilla, { ...before, slug: "alejandro-padilla" });
+    for (const person of [collins, crane, moylan]) await store(person, before);
+    serveLegislators({
+      current: [padilla, collins, crane, moylan, franklin, ...EVERYONE_ELSE],
+    });
+
+    expect(await (await invokeCron(GET)).json()).toMatchObject({
+      created: 1,
+      updated: 4,
+    });
+    expect(await stored(padilla)).toMatchObject({
+      firstName: "Alejandro",
+      nickname: "Alex",
+      officialName: "Alex Padilla",
+      slug: "alejandro-padilla",
+    });
+    expect(await stored(collins)).toMatchObject({
+      nickname: null,
+      officialName: "Susan M. Collins",
+    });
+    expect(await stored(crane)).toMatchObject({
+      nickname: "Eli",
+      officialName: "Elijah Crane",
+    });
+    expect(await stored(moylan)).toMatchObject({
+      nickname: "Jim",
+      officialName: "James C. Moylan",
+    });
+    expect(await stored(franklin)).toMatchObject({
+      nickname: null,
+      officialName: "Scott Franklin",
+      slug: "c-franklin",
+    });
+    expect(await (await invokeCron(GET)).json()).toMatchObject({ updated: 0 });
+  });
+
+  it("names those who left before we kept these names, in one read of the file", async () => {
+    const casey = legislator({
+      bioguide: "C001070",
+      first: "Robert",
+      last: "Casey",
+      nickname: "Bob",
+      official: "Robert P. Casey, Jr.",
+      type: "sen",
+      state: "PA",
+      end: "2025-01-03",
+    });
+    const before = await store(casey, {
+      chamber: "former_senator",
+      nickname: null,
+      officialName: null,
+    });
+    const downloads = serveLegislators({
+      current: EVERYONE_ELSE,
+      historical: [casey, LINDSEY_GRAHAM],
+    });
+
+    // Nobody leaves in this run.
+    expect(await (await invokeCron(GET)).json()).toMatchObject({
+      updated: 1,
+      retired: 0,
+    });
+    expect(await stored(casey)).toEqual({
+      ...before,
+      nickname: "Bob",
+      officialName: "Robert P. Casey, Jr.",
+    });
+
+    expect(await (await invokeCron(GET)).json()).toMatchObject({ updated: 0 });
+    expect(downloads).toEqual(["current", "historical", "current"]);
+  });
+
+  it("names somebody who leaves before a run has named them", async () => {
+    // As after a Jan 3, when the first roster we read is the new Congress's.
+    const gonzales = legislator({
+      bioguide: "G000594",
+      first: "Ernest",
+      last: "Gonzales",
+      nickname: "Tony",
+      official: "Tony Gonzales",
+      type: "rep",
+      state: "TX",
+      district: 23,
+      end: "2026-04-14",
+    });
+    await store(gonzales, { nickname: null, officialName: null });
+    serveLegislators({ current: EVERYONE_ELSE, historical: [gonzales] });
+
+    expect(await (await invokeCron(GET)).json()).toMatchObject({
+      updated: 0,
+      retired: 1,
+    });
+    expect(await stored(gonzales)).toMatchObject({
+      chamber: "former_representative",
+      nickname: "Tony",
+      officialName: "Tony Gonzales",
+    });
+  });
+
   it("marks whoever has left as former, from the day they left, and keeps the rest of their row", async () => {
     // David Scott left in April 2026 and Lindsey Graham in July. At the end of
     // the year both were still listed as sitting members.
@@ -191,6 +333,7 @@ describe("GET /api/cron/fetch-representatives", () => {
       bioguide: "S001157",
       first: "David",
       last: "Scott",
+      official: "David Scott",
       type: "rep",
       state: "GA",
       district: 13,
@@ -203,6 +346,8 @@ describe("GET /api/cron/fetch-representatives", () => {
       lis: "S421",
       first: "James David",
       last: "Vance",
+      nickname: "J.D.",
+      official: "J.D. Vance",
       type: "sen",
       state: "OH",
       end: "2025-01-09",

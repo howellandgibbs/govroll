@@ -46,7 +46,7 @@ function vote(overrides: Partial<RepVoteRecord> = {}): RepVoteRecord {
 }
 
 it("dates votes by the day in Washington", () => {
-  render(<RepKeyVotes keyVotes={[vote()]} repFirstName="Test" />);
+  render(<RepKeyVotes keyVotes={[vote()]} repName="Test" />);
   expect(screen.getByText("Apr 30, 2025")).toBeInTheDocument();
   cleanup();
 
@@ -58,7 +58,7 @@ it("says a key vote was on a veto, not on the bill", () => {
   render(
     <RepKeyVotes
       keyVotes={[vote({ category: "veto_override", repVote: "No" })]}
-      repFirstName="Test"
+      repName="Test"
     />,
   );
   expect(

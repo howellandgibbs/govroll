@@ -40,7 +40,7 @@ import { reportError } from "@/lib/error-reporting";
 import { formatStreamErrorForClient } from "@/lib/ai-chat-stream-errors";
 import { memberTitle } from "@/lib/member-status";
 import { hasWhyIntent } from "@/lib/rep-mention";
-import { partyLetter, seatCode } from "@/lib/representative-utils";
+import { memberName, partyLetter, seatCode } from "@/lib/representative-utils";
 import {
   findRollCallResult,
   readRollCallResults,
@@ -326,6 +326,8 @@ export async function POST(request: NextRequest) {
                 select: {
                   firstName: true,
                   lastName: true,
+                  nickname: true,
+                  officialName: true,
                   party: true,
                   state: true,
                   district: true,
@@ -797,16 +799,18 @@ function logClassifiedIntent(args: {
 function memberLabel(member: {
   firstName: string;
   lastName: string;
+  nickname: string | null;
+  officialName: string | null;
   party: string;
   state: string;
   district: string | null;
   chamber: string;
 }): string {
-  const { firstName, lastName, party, state, district, chamber } = member;
+  const { party, state, district, chamber } = member;
   const seat = [partyLetter(party), seatCode(state, district)]
     .filter(Boolean)
     .join("-");
-  return [memberTitle(chamber), firstName, lastName, `(${seat})`]
+  return [memberTitle(chamber), memberName(member), `(${seat})`]
     .filter(Boolean)
     .join(" ");
 }
@@ -840,6 +844,8 @@ async function resolveRepVoteContext(
     select: {
       firstName: true,
       lastName: true,
+      nickname: true,
+      officialName: true,
       party: true,
       state: true,
       district: true,

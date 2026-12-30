@@ -27,6 +27,27 @@ export function partyLetter(party: string): string {
 }
 
 /**
+ * What to call a member: by the name they go by ("Bernie Sanders"), or else as
+ * the House or the Senate lists them ("J. French Hill"). The roster's first and
+ * last name would make those Bernard Sanders and J. Hill, so they're only for a
+ * row the roster job hasn't given the others yet.
+ */
+export function memberName({
+  firstName,
+  lastName,
+  nickname,
+  officialName,
+}: {
+  firstName: string;
+  lastName: string;
+  nickname?: string | null;
+  officialName?: string | null;
+}): string {
+  if (nickname) return `${nickname} ${lastName}`;
+  return officialName ?? `${firstName} ${lastName}`;
+}
+
+/**
  * "U.S. Senator", "U.S. Representative", or what the House calls the members it
  * seats from places that aren't states. "Former" goes in front once they leave.
  */

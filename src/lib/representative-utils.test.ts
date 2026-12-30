@@ -1,10 +1,52 @@
 import { describe, it, expect } from "vitest";
 import {
   chamberLabel,
+  memberName,
   seatLabel,
   termLine,
   vacantSeats,
 } from "./representative-utils";
+
+describe("memberName", () => {
+  it("uses the name a member goes by", () => {
+    expect(
+      memberName({
+        firstName: "Alejandro",
+        lastName: "Padilla",
+        nickname: "Alex",
+        officialName: "Alex Padilla",
+      }),
+    ).toBe("Alex Padilla");
+    // The official name keeps the legal one here.
+    expect(
+      memberName({
+        firstName: "Margaret",
+        lastName: "Hassan",
+        nickname: "Maggie",
+        officialName: "Margaret Wood Hassan",
+      }),
+    ).toBe("Maggie Hassan");
+  });
+
+  it("uses the official name of everybody else", () => {
+    expect(
+      memberName({
+        firstName: "J.",
+        lastName: "Hill",
+        nickname: null,
+        officialName: "J. French Hill",
+      }),
+    ).toBe("J. French Hill");
+  });
+
+  it("uses first and last name where neither is stored or sent", () => {
+    const member = { firstName: "Bernard", lastName: "Sanders" };
+    expect(memberName(member)).toBe("Bernard Sanders");
+    expect(memberName({ ...member, nickname: null, officialName: null })).toBe(
+      "Bernard Sanders",
+    );
+  });
+});
 
 describe("chamberLabel", () => {
   it("names the seat, sitting or former", () => {

@@ -29,6 +29,24 @@ const cornyn: RepresentativeInfo = {
 };
 
 describe("RepHero", () => {
+  it("names a member as they're known, not by the legal first name", () => {
+    render(
+      <RepHero
+        rep={{
+          ...cornyn,
+          firstName: "Joshua",
+          lastName: "Hawley",
+          nickname: "Josh",
+          officialName: "Josh Hawley",
+        }}
+      />,
+    );
+    expect(
+      screen.getByRole("heading", { name: "Josh Hawley" }),
+    ).toBeInTheDocument();
+    expect(screen.getByAltText("Josh Hawley")).toBeInTheDocument();
+  });
+
   it("gives a sitting member's seat, term and phone number", () => {
     render(<RepHero rep={cornyn} />);
     expect(screen.getByText("U.S. Senator, TX")).toBeInTheDocument();

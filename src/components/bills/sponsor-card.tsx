@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { partyLetter } from "@/lib/representative-utils";
+import { memberName, partyLetter } from "@/lib/representative-utils";
 import { parseSponsorString } from "@/lib/sponsor";
 import { RepPhoto } from "@/components/representatives/rep-photo";
 
@@ -11,6 +11,8 @@ type RepMatch = {
   slug: string | null;
   firstName: string;
   lastName: string;
+  nickname: string | null;
+  officialName: string | null;
 } | null;
 
 type Cosponsor = {
@@ -18,6 +20,8 @@ type Cosponsor = {
   slug: string | null;
   firstName: string;
   lastName: string;
+  nickname: string | null;
+  officialName: string | null;
   state: string;
   party: string;
 };
@@ -25,7 +29,7 @@ type Cosponsor = {
 interface SponsorCardProps {
   /** Raw sponsor text string from `Bill.sponsor`. */
   sponsor: string | null;
-  /** Matched Representative row, if we were able to join on name+state. */
+  /** The sponsor's own row, if they have a page here. */
   rep: RepMatch;
   /**
    * Full cosponsor list (excluding withdrawn). May be empty for bills whose
@@ -87,6 +91,8 @@ function coalitionLine(
   if (otherCount) parts.push(`${otherCount} I`);
   const split = parts.join(", ");
   const noun = `cosponsor${count === 1 ? "" : "s"}`;
+  // A new bill's count is here before its cosponsors' parties are.
+  if (!split) return `${count} ${noun}`;
 
   // Bipartisan threshold: ≥3 from the minority major party (same heuristic as
   // momentum scoring in src/lib/momentum.ts).
@@ -120,6 +126,7 @@ function coalitionLine(
  *  encoded by letter only — identical frames for every party, no tints. */
 function CosponsorRow({ cosponsor }: { cosponsor: Cosponsor }) {
   const href = `/representatives/${cosponsor.slug || cosponsor.bioguideId}`;
+  const name = memberName(cosponsor);
   return (
     <Link
       href={href}
@@ -128,16 +135,13 @@ function CosponsorRow({ cosponsor }: { cosponsor: Cosponsor }) {
       <div className="bg-muted relative h-7 w-7 flex-shrink-0 overflow-hidden rounded-full">
         <RepPhoto
           bioguideId={cosponsor.bioguideId}
-          firstName={cosponsor.firstName}
+          name={name}
           lastName={cosponsor.lastName}
-          alt={`${cosponsor.firstName} ${cosponsor.lastName}`}
           imgClassName="object-[center_20%]"
           fallbackClassName="text-xs font-semibold"
         />
       </div>
-      <p className="text-ink min-w-0 flex-1 truncate text-base">
-        {cosponsor.firstName} {cosponsor.lastName}
-      </p>
+      <p className="text-ink min-w-0 flex-1 text-base leading-snug">{name}</p>
       <span className="flex flex-shrink-0 items-center gap-1.5">
         <span className="party-node party-node--sm">
           {partyLetter(cosponsor.party)}
@@ -167,12 +171,17 @@ export function SponsorCard({
       ? "U.S. Senator"
       : parsed.chamberPrefix === "Del."
         ? "Delegate"
-        : parsed.chamberPrefix === "Res.Comm."
+        : parsed.chamberPrefix === "Resident Commissioner"
           ? "Resident Commissioner"
           : "U.S. Representative";
 
   const locationLabel = `${parsed.state}${parsed.district ? `-${parsed.district}` : ""}`;
-  const displayName = `${parsed.firstName} ${parsed.lastName}`;
+  // Named as on the page the card links to. Until the roster job has filled in
+  // what a member goes by, their row has only the legal name ("Garland Barr"),
+  // and Congress.gov's is better ("Andy Barr").
+  const displayName = memberName(
+    rep?.nickname || rep?.officialName ? rep : parsed,
+  );
 
   const demCosponsors = cosponsors.filter((c) => partyCode(c.party) === "D");
   const repCosponsors = cosponsors.filter((c) => partyCode(c.party) === "R");
@@ -201,16 +210,15 @@ export function SponsorCard({
   const canExpand = cosponsors.length > 0;
 
   // Sponsor identity row — photo, name, chamber, "View profile" arrow. The
-  // whole row links to the rep's profile when we have a match; otherwise
-  // it's a static div (prior Congress / name-join miss).
+  // whole row links to the rep's profile when they have one; otherwise it's
+  // a static div (most sponsors from earlier Congresses).
   const sponsorRow = (
     <>
       <div className="bg-muted relative h-15 w-12 flex-shrink-0 overflow-hidden rounded-md">
         <RepPhoto
           bioguideId={rep?.bioguideId ?? null}
-          firstName={parsed.firstName}
+          name={displayName}
           lastName={parsed.lastName}
-          alt={displayName}
           imgClassName="object-[center_20%]"
           fallbackClassName="text-sm font-semibold"
         />

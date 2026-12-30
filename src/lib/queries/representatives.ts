@@ -16,18 +16,20 @@ export interface RepSearchResult extends RepresentativeInfo {
 /**
  * Tiny full-name search across the Representative table. The full set is
  * ~540 rows so a sequential scan is faster than maintaining a tsvector,
- * and ILIKE prefix matching covers the realistic queries: a last name
- * ("Schumer"), a first+last ("Chuck Schumer"), or a bioguide id
- * ("S000148"). Trigram is intentionally NOT used here — adding typo
- * tolerance to a 540-row table buys little but slows the rank predicate
- * enough to be worth deferring until the demand is real.
+ * and LIKE covers the realistic queries: a last name ("Schumer"), a
+ * first+last ("Chuck Schumer"), or a bioguide id ("S000148"). Trigram is
+ * intentionally NOT used here — adding typo tolerance to a 540-row table
+ * buys little but slows the rank predicate enough to be worth deferring
+ * until the demand is real.
  *
- * Nicknames + acronyms are handled via query expansion (see
- * representative-name-aliases.ts): "Bernie Sanders" runs as both
- * "bernie sanders" AND "bernard sanders" so the canonical record is
- * still findable. Each variant is a cheap ILIKE on 540 rows; a couple
- * of extra round trips is the right tradeoff vs. maintaining an alias
- * column on the data model.
+ * A member is found by any of their names (legal, nickname, official), typed
+ * with or without its accents. Each word is looked for by itself, so that
+ * "Val Hoyle" finds Val T. Hoyle, and "Chris Coons" Christopher.
+ *
+ * That leaves short forms which aren't part of the long one ("Andy" for
+ * Andrew) and which the roster doesn't record, and handles like "AOC". Those
+ * come from query expansion (see representative-name-aliases.ts): "Andy Ogles"
+ * also runs as "andrew ogles". Each variant is a cheap scan of 540 rows.
  *
  * People who have left are found too, after everybody in office.
  */
@@ -35,10 +37,13 @@ export async function searchRepresentatives(
   query: string,
   limit = 5,
 ): Promise<RepSearchResult[]> {
-  const trimmed = query.trim();
-  if (trimmed.length < 2) return [];
+  const typed = query
+    .trim()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, ""); // accents
+  if (typed.length < 2) return [];
 
-  const variants = expandQueryVariants(trimmed);
+  const variants = expandQueryVariants(typed);
   const variantResults = await Promise.all(
     variants.map((v) => runVariantQuery(v, limit)),
   );
@@ -66,13 +71,15 @@ export async function searchRepresentatives(
     .slice(0, limit);
 }
 
+/** `term` is in lower case and has no accents. */
 async function runVariantQuery(
   term: string,
   limit: number,
 ): Promise<RepSearchResult[]> {
-  // Match conditions are arranged so the highest-signal hit (last-name
-  // prefix) is also tier 0 in the ORDER BY, keeping ranking and
-  // membership in lockstep without a second pass.
+  const words = term.split(/\s+/).map((word) => `%${word}%`);
+  // `names` is every name of a member's, folded like the term, each after a
+  // bar: "|hoyle|valerie hoyle|val t. hoyle". The last name comes first, since
+  // starting with the term is the best match there is.
   const rows = await prisma.$queryRaw<RawRepRow[]>`
     SELECT
       id,
@@ -80,6 +87,8 @@ async function runVariantQuery(
       slug,
       "firstName",
       "lastName",
+      nickname,
+      "officialName",
       state,
       district,
       party,
@@ -88,18 +97,30 @@ async function runVariantQuery(
       link,
       phone,
       CASE
-        WHEN "lastName" ILIKE ${term + "%"} THEN 0
-        WHEN ("firstName" || ' ' || "lastName") ILIKE ${term + "%"} THEN 1
-        WHEN "firstName" ILIKE ${term + "%"} THEN 2
-        WHEN "bioguideId" ILIKE ${term + "%"} THEN 3
-        ELSE 4
+        WHEN names LIKE ${`|${term}%`} THEN 0
+        WHEN names LIKE ${`%|${term}%`} THEN 1
+        WHEN "bioguideId" ILIKE ${`${term}%`} THEN 2
+        ELSE 3
       END AS "matchTier"
     FROM "Representative"
+    CROSS JOIN LATERAL (
+      SELECT lower(regexp_replace(
+        normalize(
+          '|' || concat_ws(
+            '|',
+            "lastName",
+            "firstName" || ' ' || "lastName",
+            nickname || ' ' || "lastName",
+            "officialName"
+          ),
+          NFD
+        ),
+        '[\\u0300-\\u036f]', '', 'g'
+      )) AS names
+    ) AS folded
     WHERE
-      "lastName" ILIKE ${term + "%"}
-      OR "firstName" ILIKE ${term + "%"}
-      OR ("firstName" || ' ' || "lastName") ILIKE ${"%" + term + "%"}
-      OR "bioguideId" ILIKE ${term + "%"}
+      names LIKE ALL(${words}::text[])
+      OR "bioguideId" ILIKE ${`${term}%`}
     ORDER BY
       chamber = ANY(${SITTING_CHAMBERS}::text[]) DESC,
       "matchTier" ASC,
@@ -114,6 +135,8 @@ async function runVariantQuery(
     slug: r.slug,
     firstName: r.firstName,
     lastName: r.lastName,
+    nickname: r.nickname,
+    officialName: r.officialName,
     state: r.state,
     district: r.district,
     party: r.party,
@@ -131,6 +154,8 @@ interface RawRepRow {
   slug: string | null;
   firstName: string;
   lastName: string;
+  nickname: string | null;
+  officialName: string | null;
   state: string;
   district: string | null;
   party: string;

@@ -4,10 +4,13 @@
  * Two transformations are applied:
  *
  *   1. **Nicknames** — common American given-name diminutives that map to
- *      one or more canonical first names. "Bernie" → ["Bernard"], "Pat"
+ *      one or more canonical first names. "Dick" → ["Richard"], "Pat"
  *      → ["Patrick", "Patricia"]. Applied to every whitespace-delimited
- *      token of the query so "Bernie Sanders" expands to both
- *      "bernie sanders" and "bernard sanders".
+ *      token of the query so "Dick Durbin" expands to both "dick durbin"
+ *      and "richard durbin". The roster names some members' nicknames
+ *      itself (Representative.nickname); this is for the rest, and for
+ *      short forms that aren't part of the long one: "chris" already finds
+ *      Christopher.
  *
  *   2. **Acronyms / nicknames-as-handle** — initialisms and informal
  *      handles for specific legislators that aren't compositional
@@ -25,6 +28,8 @@
  */
 
 const NICKNAMES: Record<string, string[]> = {
+  abe: ["abraham"],
+  andy: ["andrew"],
   bernie: ["bernard"],
   bill: ["william"],
   billy: ["william"],
@@ -32,6 +37,7 @@ const NICKNAMES: Record<string, string[]> = {
   bobby: ["robert"],
   charlie: ["charles"],
   chuck: ["charles"],
+  dave: ["david"],
   dick: ["richard"],
   ed: ["edward", "edmund"],
   eddie: ["edward"],
@@ -44,6 +50,7 @@ const NICKNAMES: Record<string, string[]> = {
   joe: ["joseph"],
   kate: ["katherine", "kathleen"],
   liz: ["elizabeth"],
+  lou: ["louis", "luis"],
   meg: ["margaret"],
   mike: ["michael"],
   mitch: ["mitchell"],

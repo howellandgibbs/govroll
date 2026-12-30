@@ -169,6 +169,16 @@ describe("getRepresentativesByAddress", () => {
     expect(asked).toEqual(["Current_Current"]);
   });
 
+  it("names members as they're known", async () => {
+    const montpelier = "115 State St, Montpelier, VT 05633";
+    censusKnows({ [montpelier]: { state: "VT", next: "5000", now: "5000" } });
+    await member("Bernard Sanders", "senator", "VT");
+    await getTestPrisma().representative.updateMany({
+      data: { nickname: "Bernie", officialName: "Bernard Sanders" },
+    });
+    expect((await lookUp(montpelier))?.names).toEqual(["Bernie Sanders"]);
+  });
+
   it("gives the one member of a state or territory with a single seat", async () => {
     const montpelier = "115 State St, Montpelier, VT 05633";
     const washington = "1350 Pennsylvania Ave NW, Washington, DC 20004";

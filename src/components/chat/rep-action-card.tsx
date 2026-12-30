@@ -114,11 +114,11 @@ function PromotedRep({
     if (isWhyIntent && hasVote) {
       return isUserRep
         ? `Call ${rep.lastName}'s office to ask why they voted ${voteLabel}`
-        : `${rep.firstName} ${rep.lastName} hasn't publicly explained this vote — call their office to ask`;
+        : `Govroll has no statement from ${rep.name} on this vote — call their office to ask why`;
     }
     return isUserRep
       ? `Tell ${rep.lastName} how you want them to vote`
-      : `Contact ${rep.firstName} ${rep.lastName}`;
+      : `Contact ${rep.name}`;
   })();
 
   return (
@@ -134,16 +134,14 @@ function PromotedRep({
           <div className="bg-muted relative h-11 w-9 flex-shrink-0 overflow-hidden">
             <RepPhoto
               bioguideId={rep.bioguideId ?? null}
-              firstName={rep.firstName}
+              name={rep.name}
               lastName={rep.lastName}
               imgClassName="object-[center_20%]"
               fallbackClassName="text-xs font-semibold"
             />
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-ink truncate text-sm font-semibold">
-              {rep.firstName} {rep.lastName}
-            </p>
+            <p className="text-ink text-sm font-semibold">{rep.name}</p>
             <p className="text-ink-muted flex min-w-0 items-start gap-1.5 text-xs">
               <span className="party-node party-node--sm" aria-hidden>
                 {partyLetter(rep.party)}
@@ -178,7 +176,7 @@ function CompactRepRow({ rep }: { rep: RepresentativeWithVote }) {
         className="min-w-0 flex-1 truncate transition-opacity hover:opacity-80"
       >
         <span className="text-ink font-medium">
-          {rep.firstName[0]}. {rep.lastName}
+          {rep.name[0]}. {rep.lastName}
         </span>
         {voteLabel ? (
           <span
@@ -211,7 +209,7 @@ function RepActions({
       {rep.phone ? (
         <a
           href={`tel:${rep.phone}`}
-          aria-label={`Call ${rep.firstName} ${rep.lastName} at ${rep.phone}`}
+          aria-label={`Call ${rep.name} at ${rep.phone}`}
           title={rep.phone}
           className="text-ink-muted hover:text-sapphire-deep hover:bg-muted inline-flex items-center justify-center p-1.5 transition-colors"
         >
@@ -223,7 +221,7 @@ function RepActions({
           href={rep.link}
           target="_blank"
           rel="noopener noreferrer"
-          aria-label={`${rep.firstName} ${rep.lastName} on Congress.gov`}
+          aria-label={`${rep.name} on Congress.gov`}
           title="Open profile on Congress.gov"
           className="text-ink-muted hover:text-sapphire-deep hover:bg-muted inline-flex items-center justify-center p-1.5 transition-colors"
         >

@@ -7,6 +7,7 @@
  *   "Rep. Arrington, Jodey C. [R-TX-19]"
  *   "Sen. Ernst, Joni [R-IA]"
  *   "Del. Norton, Eleanor Holmes [D-DC]"
+ *   "Rescom. Hernández, Pablo Jose [D-PR-At Large]"
  *
  * We parse this to find the matching Representative row so the UI can
  * render a real photo + link to the rep's profile. Best-effort only —
@@ -15,7 +16,7 @@
  */
 
 export interface ParsedSponsor {
-  chamberPrefix: "Rep." | "Sen." | "Del." | "Res.Comm." | null;
+  chamberPrefix: "Rep." | "Sen." | "Del." | "Resident Commissioner" | null;
   firstName: string;
   lastName: string;
   party: string; // "R" | "D" | "I" | "L" | "G" — single letter
@@ -30,9 +31,9 @@ export function parseSponsorString(raw: string | null): ParsedSponsor | null {
   const trimmed = raw.trim();
 
   // Match: <prefix>. LastName, FirstName (optional middle) [Party-State[-District]]
-  // Prefix can be Rep | Sen | Del (delegate) | Res.Comm. (resident commissioner)
+  // Prefix can be Rep | Sen | Del (delegate) | Rescom (resident commissioner)
   const m =
-    /^(Rep|Sen|Del|Res\.Comm)\.\s+([^,]+?),\s+([^\[]+?)\s*\[([A-Z])-([A-Z]{2})(?:-([^\]]+))?\]\s*$/.exec(
+    /^(Rep|Sen|Del|Rescom)\.\s+([^,]+?),\s+([^\[]+?)\s*\[([A-Z])-([A-Z]{2})(?:-([^\]]+))?\]\s*$/.exec(
       trimmed,
     );
   if (!m) return null;
@@ -43,7 +44,10 @@ export function parseSponsorString(raw: string | null): ParsedSponsor | null {
   const firstName = firstNameFull.trim().split(/\s+/)[0].replace(/\.$/, "");
 
   return {
-    chamberPrefix: `${prefix}.` as ParsedSponsor["chamberPrefix"],
+    chamberPrefix:
+      prefix === "Rescom"
+        ? "Resident Commissioner"
+        : (`${prefix}.` as ParsedSponsor["chamberPrefix"]),
     firstName,
     lastName: lastName.trim(),
     party,

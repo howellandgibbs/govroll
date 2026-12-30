@@ -1,14 +1,16 @@
+import { pageMetadata } from "@/lib/page-metadata";
 import { prisma } from "@/lib/prisma";
 import { unstable_cache } from "next/cache";
 import { LiveFeed } from "./live-feed";
 import { DonorGrid } from "./donor-grid";
 import Link from "next/link";
 
-export const metadata = {
+export const metadata = pageMetadata({
+  path: "/made-possible-by",
   title: "Made Possible By — Govroll",
   description:
     "Govroll is funded by supporters. Meet the people keeping civic transparency alive.",
-};
+});
 
 // The donor lists tolerate a 5-minute stale window, so they're cached in
 // the Data Cache (getMadePossibleData) rather than running all six queries

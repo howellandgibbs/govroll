@@ -1,5 +1,6 @@
 import { getCongressStartDate, getCurrentCongress } from "./momentum";
 import { prisma } from "./prisma";
+import { memberName } from "./representative-utils";
 
 /**
  * Look up representatives by address.
@@ -376,7 +377,7 @@ export async function getRepresentativesByAddress(address: string) {
 
   const officials = [
     ...senators.map((s) => ({
-      name: `${s.firstName} ${s.lastName}`,
+      name: memberName(s),
       party: s.party,
       bioguideId: s.bioguideId,
       slug: s.slug,
@@ -393,7 +394,7 @@ export async function getRepresentativesByAddress(address: string) {
       id: s.id,
     })),
     ...houseReps.map((r) => ({
-      name: `${r.firstName} ${r.lastName}`,
+      name: memberName(r),
       party: r.party,
       bioguideId: r.bioguideId,
       slug: r.slug,

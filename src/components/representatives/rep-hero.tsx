@@ -1,6 +1,11 @@
 import type { RepresentativeInfo } from "@/types";
 import { isSittingMember } from "@/lib/member-status";
-import { partyLetter, seatLabel, termLine } from "@/lib/representative-utils";
+import {
+  memberName,
+  partyLetter,
+  seatLabel,
+  termLine,
+} from "@/lib/representative-utils";
 import { RepPhoto } from "./rep-photo";
 
 interface RepHeroProps {
@@ -8,6 +13,7 @@ interface RepHeroProps {
 }
 
 export function RepHero({ rep }: RepHeroProps) {
+  const name = memberName(rep);
   const term = termLine(rep);
 
   return (
@@ -16,7 +22,7 @@ export function RepHero({ rep }: RepHeroProps) {
       <div className="border-ink bg-sand relative h-28 w-28 flex-shrink-0 overflow-hidden rounded-full border-[1.5px]">
         <RepPhoto
           bioguideId={rep.bioguideId}
-          firstName={rep.firstName}
+          name={name}
           lastName={rep.lastName}
         />
       </div>
@@ -25,7 +31,7 @@ export function RepHero({ rep }: RepHeroProps) {
       <div className="space-y-3">
         <div>
           <h1 className="wdth-110 text-ink text-3xl leading-tight font-bold sm:text-4xl">
-            {rep.firstName} {rep.lastName}
+            {name}
           </h1>
           <p className="text-ink-muted mt-1 text-base">{seatLabel(rep)}</p>
         </div>

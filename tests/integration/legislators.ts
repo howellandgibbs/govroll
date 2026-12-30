@@ -8,17 +8,26 @@ export function legislator({
   lis,
   first,
   last,
+  nickname,
+  official,
   ...term
 }: {
   bioguide: string;
   lis?: string;
   first: string;
   last: string;
+  nickname?: string;
+  official?: string;
 } & Pick<LegislatorTerm, "type" | "state"> &
   Partial<LegislatorTerm>): Legislator {
   return {
     id: { bioguide, ...(lis ? { lis } : {}) },
-    name: { first, last },
+    name: {
+      first,
+      last,
+      ...(nickname ? { nickname } : {}),
+      ...(official ? { official_full: official } : {}),
+    },
     terms: [
       {
         start: "2025-01-03",
@@ -56,6 +65,7 @@ export const TEDFORD = legislator({
   bioguide: "T000493",
   first: "Mark",
   last: "Tedford",
+  official: "Mark Tedford",
   type: "rep",
   state: "OK",
   district: 1,
@@ -69,6 +79,7 @@ export const HERN = legislator({
   lis: "S442",
   first: "Kevin",
   last: "Hern",
+  official: "Kevin Hern",
   type: "sen",
   state: "OK",
   start: "2026-11-30",
@@ -80,6 +91,7 @@ export const LAMALFA = legislator({
   bioguide: "L000578",
   first: "Doug",
   last: "LaMalfa",
+  official: "Doug LaMalfa",
   type: "rep",
   state: "CA",
   district: 1,
@@ -93,6 +105,7 @@ export const LINDSEY_GRAHAM = legislator({
   lis: "S293",
   first: "Lindsey",
   last: "Graham",
+  official: "Lindsey Graham",
   type: "sen",
   state: "SC",
   start: "2021-01-03",
@@ -104,6 +117,7 @@ export const DARLINE_GRAHAM = legislator({
   lis: "S441",
   first: "Darline",
   last: "Graham Nordone",
+  official: "Darline Graham",
   type: "sen",
   state: "SC",
   start: "2026-07-14",

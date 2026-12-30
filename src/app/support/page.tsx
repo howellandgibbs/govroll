@@ -7,17 +7,19 @@ import {
   TRAILING_WINDOW_MONTHS,
   totalMonthlyCostCents,
 } from "@/lib/site-costs";
+import { pageMetadata } from "@/lib/page-metadata";
 import { prisma } from "@/lib/prisma";
 import { unstable_cache } from "next/cache";
 import { DonateForm } from "./donate-form";
 import { BudgetThermometer } from "./budget-thermometer";
 import Link from "next/link";
 
-export const metadata = {
+export const metadata = pageMetadata({
+  path: "/support",
   title: "Support Govroll — Keep Civic Tools Free",
   description:
     "Govroll is supported by citizens, not lobbyists. See exactly what it costs to run each month — and chip in if you want to.",
-};
+});
 
 // The budget + donor counts tolerate a 5-minute stale window, so they're
 // cached in the Data Cache (getSupportData) instead of running on every

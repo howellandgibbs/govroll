@@ -1,10 +1,12 @@
 import "dotenv/config";
+import type { Prisma } from "../generated/prisma/client";
 import { runWithConcurrency } from "../lib/concurrency";
 import {
   billMetadataColumns,
   fetchBillMetadata,
   isQuotaError,
 } from "../lib/congress-api";
+import { LIVE_TIERS } from "../lib/momentum";
 import { parseBillId } from "../lib/parse-bill-id";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
 
@@ -12,6 +14,16 @@ const prisma = createStandalonePrisma();
 
 /** Bills fetched at once, as in backfill-bill-text. */
 const CONCURRENCY = 3;
+
+/** How long a live bill without a topic waits before we look for one again.
+ *  Congress.gov adds topics days to months after a bill is introduced. */
+const TOPIC_RECHECK_DAYS = 7;
+
+/** The share of a batch that those bills may take. The rest stays for the bills
+ *  that have no sponsor or summary. */
+const TOPIC_SHARE = 0.6;
+
+const MS_PER_DAY = 86_400_000;
 
 export interface RefreshMetadataResult {
   ok: number;
@@ -29,10 +41,15 @@ export interface RefreshMetadataResult {
  * Selection mirrors the other backfill crons (backfill-bill-text,
  * backfill-bill-actions): pick bills that still have a metadata gap — no
  * sponsor, no sponsorBioguideId (older rows have sponsor text but predate the
- * column), or no CRS summary (shortText) — and process the least-recently-
- * refreshed first via `lastMetadataRefreshAt ASC NULLS FIRST`. The
- * `introducedDate DESC` tiebreak surfaces recent legislation first among the
- * never-refreshed bills so the listing page enriches new bills promptly.
+ * column), no topic (policyArea), or no CRS summary (shortText) — and process
+ * the least-recently-refreshed first via `lastMetadataRefreshAt ASC NULLS
+ * FIRST`. The `introducedDate DESC` tiebreak surfaces recent legislation first
+ * among the never-refreshed bills so the listing page enriches new bills
+ * promptly.
+ *
+ * Live bills without a topic go first, because the topic filters on /bills
+ * can't find them. The queue takes months to go round: on Dec 28 2026, 646 of
+ * them had a topic on Congress.gov that we hadn't read.
  *
  * CRITICAL: every successful Congress.gov call stamps `lastMetadataRefreshAt`,
  * even when the CRS summary is still unpublished. That timestamp is the cursor
@@ -60,27 +77,49 @@ export async function refreshBillMetadataFunction(
   const started = Date.now();
   const deadlineMs = opts.deadlineMs ?? Number.POSITIVE_INFINITY;
 
-  const bills = await prisma.bill.findMany({
+  const select = { id: true, billId: true };
+  const orderBy: Prisma.BillOrderByWithRelationInput[] = [
+    { lastMetadataRefreshAt: { sort: "asc", nulls: "first" } },
+    { introducedDate: "desc" },
+  ];
+  const withoutTopic = await prisma.bill.findMany({
     where: {
+      policyArea: null,
+      momentumTier: { in: LIVE_TIERS },
+      OR: [
+        { lastMetadataRefreshAt: null },
+        {
+          lastMetadataRefreshAt: {
+            lt: new Date(started - TOPIC_RECHECK_DAYS * MS_PER_DAY),
+          },
+        },
+      ],
+    },
+    select,
+    orderBy,
+    take: Math.ceil(limit * TOPIC_SHARE),
+  });
+  const others = await prisma.bill.findMany({
+    where: {
+      id: { notIn: withoutTopic.map((bill) => bill.id) },
       OR: [
         { sponsor: null },
         // Older rows have sponsor *text* but predate the sponsorBioguideId
         // column. Refetch fills in the id so the rep card can match the
         // sponsor to the user's reps.
         { sponsorBioguideId: null },
+        { policyArea: null },
         // Missing CRS summary — keep it eligible until the summary publishes.
         // No cooldown branch is needed: always-stamping + the NULLS-FIRST
         // cursor below rotate a just-fetched bill to the back of the queue.
         { shortText: null },
       ],
     },
-    select: { id: true, billId: true },
-    orderBy: [
-      { lastMetadataRefreshAt: { sort: "asc", nulls: "first" } },
-      { introducedDate: "desc" },
-    ],
-    take: limit,
+    select,
+    orderBy,
+    take: limit - withoutTopic.length,
   });
+  const bills = [...withoutTopic, ...others];
 
   if (bills.length === 0) {
     console.log("[refresh-metadata] no bills need refreshing");

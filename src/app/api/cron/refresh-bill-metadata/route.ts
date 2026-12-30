@@ -8,8 +8,9 @@ import { reportError } from "@/lib/error-reporting";
  *
  * Fast metadata-only refresh — sponsor, policyArea, latestAction, CRS
  * summary. No XML downloads. ~2-3s per bill. Targets bills with a metadata
- * gap (missing sponsor, sponsorBioguideId, or CRS summary), least-recently-
- * refreshed first — see refreshBillMetadataFunction for the cursor rationale.
+ * gap (missing sponsor, sponsorBioguideId, policyArea, or CRS summary): live
+ * bills without a policyArea, then the least recently refreshed. See
+ * refreshBillMetadataFunction for the cursor rationale.
  *
  * Query params:
  *   - limit (default 25, max 50) — how many bills to process this invocation

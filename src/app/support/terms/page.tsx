@@ -1,8 +1,10 @@
 import Link from "next/link";
+import { pageMetadata } from "@/lib/page-metadata";
 
-export const metadata = {
+export const metadata = pageMetadata({
+  path: "/support/terms",
   title: "Contribution Terms — Govroll",
-};
+});
 
 export default function TermsPage() {
   return (

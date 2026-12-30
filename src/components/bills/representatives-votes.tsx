@@ -174,17 +174,15 @@ function RepCard({
           >
             <RepPhoto
               bioguideId={rep.bioguideId ?? null}
-              firstName={rep.firstName}
+              name={rep.name}
               lastName={rep.lastName}
               imgClassName="object-[center_20%]"
               fallbackClassName="text-xs font-semibold"
             />
           </div>
           <div className="min-w-0 flex-1">
-            <p
-              className={`truncate font-semibold ${muted ? "text-sm" : "text-base"}`}
-            >
-              {rep.firstName} {rep.lastName}
+            <p className={`font-semibold ${muted ? "text-sm" : "text-base"}`}>
+              {rep.name}
             </p>
             <p className="text-muted-foreground text-xs">
               {rep.party.replace("Democratic", "Democrat")} · {rep.state}

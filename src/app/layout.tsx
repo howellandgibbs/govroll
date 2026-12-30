@@ -6,6 +6,7 @@ import { NavBar } from "@/components/nav-bar";
 import { Footer } from "@/components/footer";
 import { BfcacheReload } from "@/components/bfcache-reload";
 import { QueryProvider } from "@/components/query-provider";
+import { pageMetadata } from "@/lib/page-metadata";
 import { SITE_URL } from "@/lib/site-url";
 
 // Roll Call carries exactly two families (docs/design/roll-call.md):
@@ -22,28 +23,9 @@ const archivo = Archivo({
   axes: ["wdth"],
 });
 
-const SITE_TITLE = "Govroll — See What Your Representatives Are Doing";
-const SITE_DESCRIPTION =
-  "Track bills, see how your elected officials vote, and make your voice heard in the legislative process.";
-
 export const metadata: Metadata = {
-  title: SITE_TITLE,
-  description: SITE_DESCRIPTION,
   metadataBase: new URL(SITE_URL),
-  alternates: { canonical: "/" },
-  openGraph: {
-    siteName: "Govroll",
-    title: SITE_TITLE,
-    description: SITE_DESCRIPTION,
-    url: SITE_URL,
-    locale: "en_US",
-    type: "website",
-  },
-  twitter: {
-    card: "summary_large_image",
-    title: SITE_TITLE,
-    description: SITE_DESCRIPTION,
-  },
+  ...pageMetadata(),
 };
 
 export default function RootLayout({

@@ -7,6 +7,7 @@ import { RepresentativesDashboard } from "./representatives-dashboard";
 const padilla = {
   bioguideId: "P000145",
   slug: "alejandro-padilla",
+  name: "Alex Padilla",
   firstName: "Alejandro",
   lastName: "Padilla",
   party: "Democrat",
@@ -20,6 +21,7 @@ const schiff = {
   ...padilla,
   bioguideId: "S001150",
   slug: "adam-schiff",
+  name: "Adam B. Schiff",
   firstName: "Adam",
   lastName: "Schiff",
   termEnd: "2031-01-03T00:00:00.000Z",
@@ -28,6 +30,7 @@ const sherman = {
   ...padilla,
   bioguideId: "S000344",
   slug: "brad-sherman",
+  name: "Brad Sherman",
   firstName: "Brad",
   lastName: "Sherman",
   chamber: "representative",
@@ -111,7 +114,7 @@ describe("RepresentativesDashboard", () => {
 
   it("claims no vacancy when the answer doesn't say where the address is", async () => {
     showFor({ representatives: [padilla] });
-    expect(await screen.findByText("Alejandro Padilla")).toBeInTheDocument();
+    expect(await screen.findByText("Alex Padilla")).toBeInTheDocument();
     expect(screen.queryByText("Vacant seat")).toBeNull();
   });
 });
