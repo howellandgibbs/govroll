@@ -1,3 +1,4 @@
+import type { VoteChamber } from "@/lib/official-votes";
 import { voteCastAt } from "@/lib/vote-time";
 
 /**
@@ -23,14 +24,17 @@ import { voteCastAt } from "@/lib/vote-time";
  *
  *   3. A vote source that answers but has STOPPED PUBLISHING — fetch-votes
  *      walks each day, finds no roll calls, and advances its cursor exactly as
- *      it does through a recess, so neither check above can see it. The Senate
- *      is where this bites: while senate.gov refuses server-side clients, its
- *      votes come from Voteview, a mirror that publishes overnight. Caught here
- *      against an independent record of the votes — Congress.gov's own Senate
- *      actions, which name each roll call ("Record Vote Number: 253") — as a
- *      roll call Congress.gov recorded that RepresentativeVote still lacks a
- *      day and a half later. Only votes that actually happened are checked, so
- *      a weekend or a recess (no votes) can't trip it.
+ *      it does through a recess, so neither check above can see it. While
+ *      senate.gov refuses server-side clients, the Senate's votes come from
+ *      Voteview, a mirror that publishes overnight. The House's are found by
+ *      trying the next number: if the Clerk's new files stop appearing, the
+ *      House just seems not to vote.
+ *      Caught here against an independent record of the votes — Congress.gov's
+ *      own actions, which name each roll call ("Record Vote Number: 253",
+ *      "Roll no. 456") — as a roll call Congress.gov recorded that
+ *      RepresentativeVote still lacks a day or more later. Only votes that
+ *      actually happened are checked, so a weekend or a recess (no votes)
+ *      can't trip it.
  *
  *   4. The scheduler itself: the 5-minute /api/cron/tick stopping (pg_cron,
  *      pg_net or the site down), or a job that keeps failing or timing out
@@ -39,8 +43,8 @@ import { voteCastAt } from "@/lib/vote-time";
  *      (unreliable) schedule as the outside backstop.
  *
  *   5. The site showing the wrong thing even though every job ran: a bill
- *      whose chamber passed it in a recorded vote still shows an earlier
- *      status a day later. That's the outcome the whole pipeline exists for,
+ *      whose chamber voted on it a day ago still shows an earlier status.
+ *      That's the outcome the whole pipeline exists for,
  *      checked directly instead of inferred from cursors (the H.R. 185 miss on
  *      Dec 1 2026: passed the House 419–4, shown as DEAD for 16 hours). Most
  *      bills move without a recorded vote, by voice vote, unanimous consent or
@@ -155,29 +159,33 @@ export function evaluateIngestHealth(input: IngestHealthInput): HealthBreach[] {
   return breaches;
 }
 
-/** Hours past the end of a Senate roll call's day that RepresentativeVote may
- *  still lack it. Voteview publishes overnight (Sep 30's votes were in its
+/** Hours past the end of a roll call's day that RepresentativeVote may still
+ *  lack it. Counted from the day's end because Congress.gov dates an action
+ *  but doesn't time it.
+ *
+ *  The Clerk posts a House vote within minutes: on Dec 21 2026 the hourly run
+ *  had the last one 20 minutes after it.
+ *
+ *  For the Senate, Voteview publishes overnight (Sep 30's votes were in its
  *  files by 07:00 UTC Oct 1) and every fetch-votes run re-reads the last two
  *  days, so a healthy pipeline has the vote by the next midday — even with
  *  GitHub running only a quarter to a third of the hourly schedule, as it
- *  did in Oct 2026 (4–5h gaps). 36h rides out a whole missed night on top.
- *  Counted from the day's end because Congress.gov dates an action but
- *  doesn't time it. */
-export const SENATE_VOTE_GRACE_HOURS = 36;
+ *  did in Oct 2026 (4–5h gaps). 36h rides out a whole missed night on top. */
+export const ROLL_CALL_GRACE_HOURS = { house: 24, senate: 36 };
 
 /** How far back roll calls are checked. A vote missing for longer is a
  *  backfill job (fetch-votes ?since=), not a live stall — and without the
  *  bound, one old gap would page through every recess after it. */
-export const SENATE_VOTE_LOOKBACK_DAYS = 7;
+export const ROLL_CALL_LOOKBACK_DAYS = 7;
 
 /** Days either side of Congress.gov's action date that a stored roll call
  *  may fall and still match. Vote numbers restart every session, so a
  *  same-numbered vote from another year must not count. */
-export const SENATE_VOTE_MATCH_DAYS = 3;
+export const ROLL_CALL_MATCH_DAYS = 3;
 
 /** An action Congress.gov published on one of our bills: its latest action
  *  (kept current by fetch-bills) or a row of its action history
- *  (backfill-bill-actions). Only Senate roll calls are read from it. */
+ *  (backfill-bill-actions). Only roll calls are read from it. */
 export interface CongressActionSignal {
   billId: string;
   /** Congress.gov's actionDate — a calendar day, stored at UTC midnight. */
@@ -185,13 +193,14 @@ export interface CongressActionSignal {
   text: string;
 }
 
-/** A Senate roll call RepresentativeVote holds. */
+/** A roll call RepresentativeVote holds. */
 export interface StoredRollCallSignal {
+  chamber: string;
   rollCallNumber: number;
   votedAt: Date;
 }
 
-export interface SenateVoteInput {
+export interface RollCallInput {
   now: Date;
   actions: CongressActionSignal[];
   stored: StoredRollCallSignal[];
@@ -203,32 +212,44 @@ const MS_PER_DAY = 24 * MS_PER_HOUR;
 const MAX_LISTED = 5;
 
 /**
- * The Senate roll call an action records, or null. Congress.gov writes every
- * one the same way — "…by Yea-Nay Vote. 53 - 46. Record Vote Number: 253." —
- * the shape of every such action we've stored since 2023. The House writes
- * "(Roll no. 456)" instead. The older "Record Vote No. 38" now only turns up
- * in motions to reconsider, citing a vote taken anywhere up to weeks before
- * the motion's date, so it isn't read.
+ * How Congress.gov writes a roll call. The House: "…by the Yeas and Nays:
+ * 220 - 210 (Roll no. 456)." All 1,127 such actions on the 119th's bills carry
+ * the day and the bill the Clerk has for that vote. The Senate: "…by Yea-Nay
+ * Vote. 53 - 46. Record Vote Number: 253.", the shape of every such action
+ * we've stored since 2023. The older "Record Vote No. 38" now only turns up in
+ * motions to reconsider, citing a vote taken anywhere up to weeks before the
+ * motion's date, so it isn't read.
  */
-export function senateRollCallNumber(text: string): number | null {
-  const m = text.match(
-    /Yea-Nay Vote\.\s*\d+\s*-\s*\d+\.\s*Record Vote Number:\s*(\d+)/,
-  );
+const ROLL_CALL_TEXT = {
+  house: /\(Roll no\. (\d+)\)/i,
+  senate: /Yea-Nay Vote\.\s*\d+\s*-\s*\d+\.\s*Record Vote Number:\s*(\d+)/,
+};
+
+/** The number of the roll call in `chamber` that an action records, or null. */
+export function rollCallNumberIn(
+  text: string,
+  chamber: VoteChamber,
+): number | null {
+  const m = text.match(ROLL_CALL_TEXT[chamber]);
   return m ? Number(m[1]) : null;
 }
 
 /**
- * One breach when Congress.gov has recorded a Senate roll call on one of our
- * bills that RepresentativeVote still lacks SENATE_VOTE_GRACE_HOURS after the
+ * One breach when Congress.gov has recorded a roll call of `chamber` on one of
+ * our bills that RepresentativeVote still lacks ROLL_CALL_GRACE_HOURS after the
  * vote's day ended (empty array = healthy). Pure, like evaluateIngestHealth.
  *
  * Only some roll calls are visible this way — those still a bill's latest
  * action, or in an action history backfill-bill-actions has re-fetched — but
  * a stalled source misses every vote, so a stall across a voting week shows.
  */
-export function evaluateSenateVotes(input: SenateVoteInput): HealthBreach[] {
+export function evaluateRollCalls(
+  chamber: VoteChamber,
+  input: RollCallInput,
+): HealthBreach[] {
   const now = input.now.getTime();
-  const oldest = now - SENATE_VOTE_LOOKBACK_DAYS * MS_PER_DAY;
+  const oldest = now - ROLL_CALL_LOOKBACK_DAYS * MS_PER_DAY;
+  const graceHours = ROLL_CALL_GRACE_HOURS[chamber];
   // Keyed by vote: a bill's latest action and its history can name the same one.
   const missing = new Map<
     string,
@@ -236,17 +257,18 @@ export function evaluateSenateVotes(input: SenateVoteInput): HealthBreach[] {
   >();
 
   for (const a of input.actions) {
-    const rollCallNumber = senateRollCallNumber(a.text);
+    const rollCallNumber = rollCallNumberIn(a.text, chamber);
     if (rollCallNumber === null) continue;
     const day = a.actionDate.getTime();
     if (day < oldest) continue;
-    const dueAt = day + MS_PER_DAY + SENATE_VOTE_GRACE_HOURS * MS_PER_HOUR;
+    const dueAt = day + MS_PER_DAY + graceHours * MS_PER_HOUR;
     if (now <= dueAt) continue;
     const stored = input.stored.some(
       (s) =>
+        s.chamber === chamber &&
         s.rollCallNumber === rollCallNumber &&
         Math.abs(s.votedAt.getTime() - day) <=
-          SENATE_VOTE_MATCH_DAYS * MS_PER_DAY,
+          ROLL_CALL_MATCH_DAYS * MS_PER_DAY,
     );
     if (!stored) {
       missing.set(`${rollCallNumber}@${day}`, {
@@ -269,10 +291,11 @@ export function evaluateSenateVotes(input: SenateVoteInput): HealthBreach[] {
         `#${m.rollCallNumber} on ${m.day.toISOString().slice(0, 10)} (${m.billId})`,
     );
   if (list.length > MAX_LISTED) named.push(`+${list.length - MAX_LISTED} more`);
+  const name = chamber === "house" ? "House" : "Senate";
   return [
     {
-      pipeline: "fetch-votes-senate",
-      detail: `${list.length} Senate roll call${list.length === 1 ? "" : "s"} Congress.gov recorded still not stored ${SENATE_VOTE_GRACE_HOURS}h after the day ${list.length === 1 ? "it was" : "they were"} cast: ${named.join(", ")} — the Senate vote source stopped publishing, or fetch-votes can't read it`,
+      pipeline: `fetch-votes-${chamber}`,
+      detail: `${list.length} ${name} roll call${list.length === 1 ? "" : "s"} Congress.gov recorded still not stored ${graceHours}h after the day ${list.length === 1 ? "it was" : "they were"} cast: ${named.join(", ")} — the ${name} vote source stopped publishing, or fetch-votes can't read it`,
     },
   ];
 }
@@ -409,8 +432,7 @@ export function evaluateCronBudget(
 // The outcome: bill status after a passing vote.
 // ---------------------------------------------------------------------------
 
-/** Statuses a passing passage vote should move a bill past. The same list as
- *  backfill-bill-actions' priority pass, which is what heals them. */
+/** Statuses a passing passage vote should move a bill past. */
 export const PRE_PASSAGE_STATUSES = [
   "introduced",
   "reported",
@@ -438,8 +460,9 @@ export const STATUS_LAG_HOURS = 24;
  *  and without the bound one anomaly would page forever. */
 export const STATUS_LAG_LOOKBACK_DAYS = 14;
 
-/** One roll call on a bill whose status is in PRE_PASSAGE_STATUSES and older
- *  than the vote, with its tally. */
+/** One roll call on a bill's passage that its status may not reflect, with its
+ *  tally: either the actions we've stored don't mention it, or the status is
+ *  in PRE_PASSAGE_STATUSES and older than the vote. */
 export interface PassageVoteSignal {
   billId: string;
   currentStatus: string;
@@ -451,6 +474,9 @@ export interface PassageVoteSignal {
   votedAt: Date;
   yea: number;
   nay: number;
+  /** The bill's stored actions don't mention this vote, so whatever it did to
+   *  the bill isn't on its page. */
+  unread: boolean;
 }
 
 /**
@@ -470,10 +496,12 @@ export function rollCallPassed(
 }
 
 /**
- * One breach listing the bills whose chamber passed them in a recorded vote
- * more than STATUS_LAG_HOURS ago (within the lookback) but whose status still
- * predates that vote. Failed votes are ignored: a failed suspension leaves the
- * status where it was, correctly.
+ * One breach listing the bills with a recorded vote on passage more than
+ * STATUS_LAG_HOURS ago (within the lookback) that their status doesn't show.
+ *
+ * A vote we haven't read counts however it went: a defeat changes the status
+ * too. One we have read counts only if it passed and the status is still an
+ * earlier one, which means reconcileStatus didn't understand the action.
  */
 export function evaluateBillStatusLag(
   now: Date,
@@ -486,7 +514,7 @@ export function evaluateBillStatusLag(
     const castAt = voteCastAt(v.votedAt);
     const t = castAt.getTime();
     if (t < oldest || t > dueBy) continue;
-    if (!rollCallPassed(v.category, v.yea, v.nay)) continue;
+    if (!v.unread && !rollCallPassed(v.category, v.yea, v.nay)) continue;
     const seen = latestByBill.get(v.billId);
     if (!seen || seen.castAt.getTime() < t)
       latestByBill.set(v.billId, { ...v, castAt });
@@ -512,7 +540,7 @@ export function evaluateBillStatusLag(
   return [
     {
       pipeline: "bill-status",
-      detail: `${n} bill${n === 1 ? "" : "s"} still show${n === 1 ? "s" : ""} an earlier status more than ${STATUS_LAG_HOURS}h after a passing vote: ${named.join(", ")} — backfill-bill-actions isn't reaching ${n === 1 ? "it" : "them"}, Congress.gov hasn't listed the action yet, or reconcileStatus can't read it`,
+      detail: `${n} bill${n === 1 ? "" : "s"} still show${n === 1 ? "s" : ""} an earlier status more than ${STATUS_LAG_HOURS}h after a vote on passage: ${named.join(", ")} — backfill-bill-actions isn't reaching ${n === 1 ? "it" : "them"}, Congress.gov hasn't listed the action yet, or reconcileStatus can't read it`,
     },
   ];
 }
@@ -624,10 +652,14 @@ export interface BillContentSignal {
  * the hour. Nothing records when we wrote the status, so this counts from the
  * last time we read the bill's actions, if that's later. That can only be the
  * moment we learned or a later look, so it may page late but never early.
+ *
+ * `recheckedAt` is when lib/recheck-bill-statuses last ran. It changes a status
+ * without reading anything, so it counts as a moment we may have learned.
  */
 export function evaluateBillContentLag(
   now: Date,
   bills: readonly BillContentSignal[],
+  recheckedAt: Date | null = null,
 ): HealthBreach[] {
   const oldest = now.getTime() - CONTENT_LAG_LOOKBACK_DAYS * MS_PER_DAY;
   const dueBy = now.getTime() - CONTENT_LAG_HOURS * MS_PER_HOUR;
@@ -637,6 +669,7 @@ export function evaluateBillContentLag(
       const learnedAt = Math.max(
         changedAt,
         b.lastActionRefreshAt?.getTime() ?? 0,
+        recheckedAt?.getTime() ?? 0,
       );
       if (changedAt < oldest || learnedAt > dueBy) return false;
       return b.contentReadAt === null || b.contentReadAt.getTime() < changedAt;

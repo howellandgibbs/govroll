@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { delay, http, HttpResponse } from "msw";
 import { GET } from "@/app/api/cron/backfill-bill-actions/route";
+import { FIRST_LAW_CONGRESS } from "@/lib/congress-api";
+import { getCurrentCongress } from "@/lib/momentum";
 import { server } from "../msw-server";
 import { getTestPrisma } from "../db";
 import { seedBill, seedRepresentative } from "../fixtures";
@@ -61,11 +63,13 @@ async function seedPassedButStale() {
   return bill;
 }
 
-/** Set the clock to today at `hour` UTC. Only Date is faked: the database
- *  client and MSW need real timers. */
+/** Set the clock to `hour` UTC on a day in December 2026: most bills here are
+ *  the 119th Congress's, and the job treats those of the sitting Congress
+ *  differently. Only Date is faked: the database client and MSW need real
+ *  timers. */
 function setHour(hour: number) {
-  const now = new Date();
-  now.setUTCHours(hour, 0, 20, 0);
+  const now = new Date("2026-12-15T00:00:20Z");
+  now.setUTCHours(hour);
   vi.useFakeTimers({ now, toFake: ["Date"] });
 }
 
@@ -361,7 +365,7 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     expect(body.remaining).toBe(0);
   });
 
-  it("priority pass picks bills with vote-after-status mismatch even if mis-tiered", async () => {
+  it("priority pass picks bills with an unread vote even if mis-tiered", async () => {
     // A DEAD-tier bill (would normally be excluded) where the chamber
     // has clearly passed it — the only reason it's tagged DEAD is the
     // upstream status didn't advance. Priority pass must surface it.
@@ -373,9 +377,8 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       currentStatusDate: new Date("2026-02-15"),
       momentumTier: "DEAD",
     });
-    // Seed a representative + a passage vote DATED AFTER the bill's
-    // currentStatusDate — the priority filter looks for exactly this
-    // shape.
+    // Seed a representative + a passage vote that isn't in the bill's
+    // stored actions — the priority filter looks for exactly this shape.
     const rep = await prisma.representative.create({
       data: {
         bioguideId: "P000001",
@@ -427,62 +430,420 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     expect(after?.lastActionRefreshAt).not.toBeNull();
   });
 
-  it("priority pass ignores bills whose vote dates predate currentStatusDate", async () => {
-    // Bill is "reported" on 2026-05-01, vote is from 2026-04-15.
-    // Vote is OLDER than the status, so reconcile already happened
-    // (or the bill was always at reported); not a staleness signal.
-    // Priority filter must not pick this up.
-    const prisma = getTestPrisma();
+  describe("a recorded vote we haven't read", () => {
+    /** A bill nothing but its vote can select, and that vote. */
+    async function seedVoted(opts: {
+      status: string;
+      statusDate: string;
+      votedAt: string;
+      roll: number;
+      category?: string;
+    }) {
+      const bill = await seedBill({
+        billId: `house_bill-${opts.roll}-119`,
+        billType: "house_bill",
+        currentStatus: opts.status,
+        currentStatusDate: new Date(opts.statusDate),
+        momentumTier: "DEAD",
+      });
+      const member = await seedRepresentative();
+      await getTestPrisma().representativeVote.create({
+        data: {
+          billId: bill.id,
+          representativeId: member.id,
+          vote: "Yea",
+          chamber: "house",
+          category: opts.category ?? "passage",
+          rollCallNumber: opts.roll,
+          votedAt: new Date(opts.votedAt),
+        },
+      });
+      return bill;
+    }
+    const serve = (number: number, actions: unknown[]) =>
+      server.use(
+        http.get(
+          `https://api.congress.gov/v3/bill/119/hr/${number}/actions`,
+          () => HttpResponse.json({ actions }),
+        ),
+      );
+    const statusOf = async (id: number) =>
+      (await getTestPrisma().bill.findUniqueOrThrow({ where: { id } }))
+        .currentStatus;
+
+    it("reads it even when the status is dated later", async () => {
+      // H.R. 186 passed the House 414-0 in January 2025. It was imported that
+      // December, dated by a Senate hearing, and said "Introduced" for a year.
+      const bill = await seedVoted({
+        status: "introduced",
+        statusDate: "2025-12-09",
+        votedAt: "2025-01-21T18:59:00Z",
+        roll: 18,
+      });
+      serve(18, [
+        action(
+          "2025-01-21",
+          "On motion to suspend the rules and pass the bill Agreed to by the Yeas and Nays: (2/3 required): 414 - 0 (Roll no. 18). (text: CR H237)",
+        ),
+        INTRODUCED,
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.priorityProcessed).toBe(1);
+      expect(await statusOf(bill.id)).toBe("pass_over_house");
+    });
+
+    it("reads one that failed", async () => {
+      const bill = await seedVoted({
+        status: "introduced",
+        statusDate: "2026-12-08",
+        votedAt: "2026-12-16T17:40:00Z",
+        roll: 366,
+        category: "passage_suspension",
+      });
+      serve(366, [
+        action(
+          "2026-12-16",
+          "On motion to suspend the rules and pass the bill Failed by the Yeas and Nays: (2/3 required): 205 - 216 (Roll no. 366).",
+        ),
+        INTRODUCED,
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.priorityProcessed).toBe(1);
+      expect(await statusOf(bill.id)).toBe("prov_kill_suspensionfailed");
+    });
+
+    it("leaves it alone once it's in the stored actions", async () => {
+      const bill = await seedVoted({
+        status: "pass_over_house",
+        statusDate: "2026-04-15",
+        votedAt: "2026-04-30T21:10:00Z",
+        roll: 99,
+      });
+      await getTestPrisma().billAction.create({
+        data: {
+          billId: bill.id,
+          actionDate: new Date("2026-04-30"),
+          chamber: "House",
+          // The Clerk writes "Roll no.", and twice in 2025 "Roll No."
+          text: "On passage Passed by recorded vote: 224 - 200 (Roll No. 99).",
+          actionType: "Floor",
+        },
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.priorityProcessed).toBe(0);
+    });
+  });
+
+  it("takes back a status that was never true", async () => {
+    // H.R. 5658: a request to add sponsors was once read as passage.
     const bill = await seedBill({
-      billId: "house_bill-9002-119",
+      billId: "house_bill-5658-119",
       billType: "house_bill",
-      currentStatus: "reported",
-      currentStatusDate: new Date("2026-05-01"),
-      momentumTier: "ACTIVE",
-    });
-    const rep = await prisma.representative.create({
-      data: {
-        bioguideId: "P000002",
-        firstName: "Older",
-        lastName: "Rep",
-        state: "NY",
-        district: "1",
-        party: "Republican",
-        chamber: "representative",
-        slug: "older-rep-ny",
-      },
-    });
-    await prisma.representativeVote.create({
-      data: {
-        billId: bill.id,
-        representativeId: rep.id,
-        vote: "Yea",
-        chamber: "House",
-        category: "passage",
-        rollCallNumber: 99,
-        votedAt: new Date("2026-04-15"),
-      },
+      currentStatus: "pass_over_house",
+      currentStatusDate: new Date("2026-02-04"),
+      latestActionDate: new Date("2026-02-04"),
+      momentumTier: "STALLED",
     });
     server.use(
-      http.get("https://api.congress.gov/v3/bill/119/hr/9002/actions", () =>
+      http.get("https://api.congress.gov/v3/bill/119/hr/5658/actions", () =>
         HttpResponse.json({
           actions: [
-            {
-              actionDate: "2026-05-01",
-              text: "Reported by committee",
-              type: "Committee",
-              sourceSystem: { name: "House committee actions" },
-            },
+            action(
+              "2026-02-04",
+              "ASSUMING FIRST SPONSORSHIP - Ms. Ocasio-Cortez asked unanimous consent that she may hereafter be considered as the first sponsor of H.R. 5658, a bill originally introduced by Representative Sherrill, for the purpose of adding cosponsors and requesting reprintings pursuant to clause 7 of rule XII. Agreed to without objection.",
+            ),
+            INTRODUCED,
           ],
         }),
       ),
     );
-    const res = await invokeCron(GET);
-    const body = await res.json();
-    // Routine pass picks it up (tier ACTIVE, never refreshed), but
-    // it should not be counted in the priority pass.
-    expect(body.priorityProcessed).toBe(0);
-    expect(body.processed).toBe(1);
+
+    const body = await (await invokeCron(GET)).json();
+    expect(body.statusesReconciled).toBe(1);
+    const after = await getTestPrisma().bill.findUniqueOrThrow({
+      where: { id: bill.id },
+    });
+    expect(after.currentStatus).toBe("introduced");
+  });
+
+  describe("bills on Congress.gov's list of laws", () => {
+    /** Set the clock to the full search that comes round to this Congress. */
+    function setCongress(congress: number) {
+      const THREE_HOURS = 3 * 3_600_000;
+      const now = new Date();
+      now.setUTCHours(12, 0, 20, 0);
+      const count = getCurrentCongress(now) - FIRST_LAW_CONGRESS + 1;
+      while (
+        FIRST_LAW_CONGRESS +
+          (Math.floor(now.getTime() / THREE_HOURS) % count) !==
+        congress
+      ) {
+        now.setTime(now.getTime() - THREE_HOURS);
+      }
+      vi.useFakeTimers({ now, toFake: ["Date"] });
+    }
+    const serveLaws = (congress: number, bills: unknown[]) =>
+      server.use(
+        http.get(`https://api.congress.gov/v3/law/${congress}`, () =>
+          HttpResponse.json({ bills, pagination: { count: bills.length } }),
+        ),
+      );
+    // H.R. 5985, a veterans law of 2016. Its latest action is a referral dated
+    // 20 days after it was signed, so nothing we store says it's law.
+    const seedLaw = (overrides: Parameters<typeof seedBill>[0] = {}) =>
+      seedBill({
+        billId: "house_bill-5985-114",
+        billType: "house_bill",
+        congressNumber: 114,
+        currentStatus: "introduced",
+        currentStatusDate: new Date("2016-10-19"),
+        momentumTier: "DEAD",
+        latestActionText: "Referred to the Subcommittee on Military Personnel.",
+        latestActionDate: new Date("2016-10-19"),
+        ...overrides,
+      });
+
+    it("reads one we don't show as law", async () => {
+      setCongress(114);
+      const law = await seedLaw();
+      serveLaws(114, [
+        { type: "HR", number: "5985" },
+        { type: "S", number: "1" },
+      ]);
+      server.use(
+        http.get("https://api.congress.gov/v3/bill/114/hr/5985/actions", () =>
+          HttpResponse.json({
+            actions: [
+              action(
+                "2016-10-19",
+                "Referred to the Subcommittee on Military Personnel.",
+              ),
+              action(
+                "2016-09-29",
+                "Became Public Law No: 114-228.",
+                "Library of Congress",
+              ),
+              action(
+                "2016-09-29",
+                "Signed by President.",
+                "Library of Congress",
+              ),
+            ],
+          }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(0);
+      expect(body.lawsProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: law.id },
+      });
+      expect(after.currentStatus).toBe("enacted_signed");
+    });
+
+    it("leaves alone what we already show, or read this month", async () => {
+      setCongress(114);
+      await seedLaw({ currentStatus: "enacted_signed" });
+      await seedLaw({
+        billId: "house_bill-5986-114",
+        lastActionRefreshAt: new Date(Date.now() - 10 * 24 * 3_600_000),
+      });
+      serveLaws(114, [
+        { type: "HR", number: "5985" },
+        { type: "HR", number: "5986" },
+      ]);
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.lawsProcessed).toBe(0);
+    });
+
+    it("carries on when the list can't be read", async () => {
+      setCongress(114);
+      await seedBill({
+        billId: "house_bill-61-119",
+        billType: "house_bill",
+        momentumTier: "ACTIVE",
+      });
+      server.use(
+        http.get(
+          "https://api.congress.gov/v3/law/114",
+          () => new HttpResponse(null, { status: 503 }),
+        ),
+        http.get("https://api.congress.gov/v3/bill/119/hr/61/actions", () =>
+          HttpResponse.json({ actions: [INTRODUCED] }),
+        ),
+      );
+
+      const res = await invokeCron(GET);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.lawsProcessed).toBe(0);
+      expect(body.processed).toBe(1);
+    });
+  });
+
+  describe("working out every status again when the rules change", () => {
+    const row = (billId: number, date: string, text: string) => ({
+      billId,
+      actionDate: new Date(date),
+      text,
+      actionType: "Floor",
+      chamber: "House",
+    });
+
+    it("corrects them from the actions we hold, once", async () => {
+      const db = getTestPrisma();
+      // Settled bills, which no other pass reads.
+      const tabled = await seedBill({
+        billId: "house_resolution-539-119",
+        billType: "house_resolution",
+        currentStatus: "passed_simpleres",
+        currentStatusDate: new Date("2025-09-03"),
+        latestActionDate: new Date("2025-09-03"),
+        momentumTier: "ENACTED",
+      });
+      const unsigned = await seedBill({
+        billId: "senate_bill-629-119",
+        billType: "senate_bill",
+        currentStatus: "enacted_signed",
+        currentStatusDate: new Date("2026-07-01"),
+        latestActionDate: new Date("2026-07-01"),
+        momentumTier: "ENACTED",
+      });
+      const oldLaw = await seedBill({
+        billId: "house_bill-2978-101",
+        billType: "house_bill",
+        congressNumber: 101,
+        currentStatus: "enacted_signed",
+        momentumTier: "ENACTED",
+      });
+      const right = await seedBill({
+        billId: "house_bill-3633-119",
+        billType: "house_bill",
+        currentStatus: "pass_over_house",
+        momentumTier: "DEAD",
+      });
+      await db.bill.updateMany({ data: { momentumComputedAt: new Date() } });
+      await db.billAction.createMany({
+        data: [
+          row(tabled.id, "2025-06-24", "Submitted in House"),
+          row(
+            tabled.id,
+            "2025-09-03",
+            "On motion to table Agreed to by the Yeas and Nays: 215 - 207, 2 Present (Roll no. 223).",
+          ),
+          row(
+            unsigned.id,
+            "2026-07-01",
+            "Sent to Archivist of the United States unsigned.",
+          ),
+          row(unsigned.id, "2026-07-01", "Became Public Law No: 119-99."),
+          row(oldLaw.id, "1989-10-28", "Became Public Law No: 101-131."),
+          row(
+            oldLaw.id,
+            "1989-10-28",
+            "Sent to Archivist of the United States unsigned.",
+          ),
+          row(right.id, "2025-05-29", "Introduced in House"),
+          row(
+            right.id,
+            "2025-07-17",
+            "On passage Passed by the Yeas and Nays: 294 - 134 (Roll no. 199).",
+          ),
+        ],
+      });
+      const get = (id: number) => db.bill.findUniqueOrThrow({ where: { id } });
+
+      const first = await (await invokeCron(GET)).json();
+      expect(first.statusesRechecked).toBe(4);
+      expect(first.recheckCorrected).toBe(3);
+      expect(await get(tabled.id)).toMatchObject({
+        currentStatus: "fail_originating_house",
+        currentStatusDate: new Date("2025-09-03"),
+        // So the next momentum run gives it the right tier.
+        momentumComputedAt: null,
+      });
+      expect((await get(unsigned.id)).currentStatus).toBe("enacted_tendayrule");
+      expect((await get(oldLaw.id)).currentStatus).toBe("enacted_tendayrule");
+      expect(await get(right.id)).toMatchObject({
+        currentStatus: "pass_over_house",
+        momentumComputedAt: expect.any(Date),
+      });
+
+      const second = await (await invokeCron(GET)).json();
+      expect(second.statusesRechecked).toBe(0);
+    });
+
+    it("leaves a status alone when the actions are out of date", async () => {
+      const bill = await seedBill({
+        billId: "house_bill-7613-119",
+        billType: "house_bill",
+        currentStatus: "passed_bill",
+        latestActionDate: new Date("2026-12-22"),
+        momentumTier: "ENACTED",
+      });
+      await getTestPrisma().billAction.createMany({
+        data: [
+          row(bill.id, "2026-02-20", "Introduced in House"),
+          row(
+            bill.id,
+            "2026-04-14",
+            "Passed House: On motion to suspend the rules and pass the bill, as amended Agreed to by the Yeas and Nays: (2/3 required): 396 - 10 (Roll no. 110).",
+          ),
+        ],
+      });
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.recheckCorrected).toBe(0);
+    });
+
+    it("goes on from where it stopped when time runs out", async () => {
+      const db = getTestPrisma();
+      for (const congress of [119, 118, 117]) {
+        const bill = await seedBill({
+          billId: `house_resolution-9-${congress}`,
+          billType: "house_resolution",
+          congressNumber: congress,
+          currentStatus: "passed_simpleres",
+          momentumTier: "ENACTED",
+        });
+        await db.billAction.createMany({
+          data: [
+            row(bill.id, "2022-02-01", "Submitted in House"),
+            row(bill.id, "2022-02-02", "Laid on the table."),
+          ],
+        });
+      }
+      const { recheckStatuses } = await import("@/lib/recheck-bill-statuses");
+
+      // Time for one Congress: the clock passes the deadline as it's saved.
+      const start = Date.now();
+      const slow = db.$extends({
+        query: {
+          ingestCursor: {
+            async upsert({ args, query }) {
+              const saved = await query(args);
+              vi.setSystemTime(start + 60_000);
+              return saved;
+            },
+          },
+        },
+      }) as unknown as typeof db;
+      expect(await recheckStatuses(slow, start + 30_000)).toEqual({
+        checked: 1,
+        corrected: 1,
+        finished: false,
+      });
+      const rest = await recheckStatuses(db, Date.now() + 30_000);
+      expect(rest).toEqual({ checked: 2, corrected: 2, finished: true });
+      expect(
+        await db.bill.count({ where: { currentStatus: "passed_simpleres" } }),
+      ).toBe(0);
+    });
   });
 
   describe("retry wait for a bill with a passing vote", () => {
@@ -855,6 +1216,27 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       expect(body.processed).toBe(0);
     });
 
+    it("reads as many signed bills as a run has room for", async () => {
+      // Dozens come at once in the last days of a Congress.
+      for (let n = 500; n < 515; n++) {
+        await seedBill({
+          billId: `house_bill-${n}-119`,
+          billType: "house_bill",
+          currentStatus: "passed_bill",
+          momentumTier: "ADVANCING",
+          latestActionText: "Signed by President.",
+          latestActionDate: utcDay(1),
+        });
+        serve(`119/hr/${n}`, [
+          action(iso(utcDay(1)), "Signed by President.", "Library of Congress"),
+        ]);
+      }
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(15);
+      expect(body.statusesReconciled).toBe(15);
+    });
+
     it("reads bills that moved ahead of newer hearings and referrals", async () => {
       const introduced = (number: number) =>
         seedBill({
@@ -1047,6 +1429,220 @@ describe("GET /api/cron/backfill-bill-actions", () => {
     expect(sb?.currentStatus).toBe("pass_over_senate");
   });
 
+  it("evidence pass takes a printed Senate hearing as a sign the House passed it", async () => {
+    // H.R. 3684, the Infrastructure Act of 2021, shown as a dead bill.
+    const law = await seedBill({
+      billId: "house_bill-3684-117",
+      billType: "house_bill",
+      congressNumber: 117,
+      currentStatus: "introduced",
+      momentumTier: "DEAD",
+      latestActionText:
+        "Committee on Banking, Housing, and Urban Affairs. Hearings held. Hearings printed: S.Hrg. 117-741.",
+      latestActionDate: new Date("2022-08-04"),
+    });
+    server.use(
+      http.get("https://api.congress.gov/v3/bill/117/hr/3684/actions", () =>
+        HttpResponse.json({
+          actions: [
+            action(
+              "2021-11-15",
+              "Became Public Law No: 117-58.",
+              "Library of Congress",
+            ),
+            action("2021-11-15", "Signed by President.", "Library of Congress"),
+          ],
+        }),
+      ),
+    );
+
+    const body = await (await invokeCron(GET)).json();
+    expect(body.evidenceProcessed).toBe(1);
+    const after = await getTestPrisma().bill.findUniqueOrThrow({
+      where: { id: law.id },
+    });
+    expect(after.currentStatus).toBe("enacted_signed");
+  });
+
+  it.each([
+    {
+      // The American Health Care Act, which the House passed 217-213.
+      billId: "house_bill-1628-115",
+      latest: "Returned to the Calendar. Calendar No. 120.",
+      passed:
+        "Passed/agreed to in House: On passage Passed by recorded vote: 217 - 213 (Roll no. 256).",
+      status: "pass_over_house",
+    },
+    {
+      billId: "house_bill-1239-110",
+      latest:
+        "Committee on Energy and Natural Resources. Ordered to be reported without amendment favorably.",
+      passed:
+        "Passed/agreed to in House: On motion to suspend the rules and pass the bill, as amended Agreed to by voice vote.",
+      status: "pass_over_house",
+    },
+    {
+      billId: "senate_bill-692-115",
+      latest: "Referred to the Subcommittee on Environment.",
+      passed:
+        "Passed/agreed to in Senate: Passed Senate with an amendment by Unanimous Consent.",
+      status: "pass_over_senate",
+    },
+  ])(
+    "evidence pass knows the other chamber's wording: $billId",
+    async ({ billId, latest, passed, status }) => {
+      const [billType, number, congress] = billId.split("-");
+      const bill = await seedBill({
+        billId,
+        billType,
+        congressNumber: Number(congress),
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: latest,
+        latestActionDate: new Date("2017-10-13"),
+      });
+      const code = billType === "house_bill" ? "hr" : "s";
+      server.use(
+        http.get(
+          `https://api.congress.gov/v3/bill/${congress}/${code}/${number}/actions`,
+          () =>
+            HttpResponse.json({
+              actions: [
+                action("2017-10-13", latest),
+                action("2017-05-04", passed, "Library of Congress"),
+              ],
+            }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe(status);
+    },
+  );
+
+  it.each([
+    {
+      billId: "house_resolution-539-119",
+      latest:
+        "On motion to table Agreed to by the Yeas and Nays: 215 - 207, 2 Present (Roll no. 223).",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "house_resolution-598-119",
+      latest:
+        "Pursuant to the provisions of H. Res. 672, H. Res. 598 is laid on the table.",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "senate_joint_resolution-89-119",
+      latest:
+        "Indefinitely postponed by Senate by Unanimous Consent. (consideration: CR S8395)",
+      status: "fail_originating_senate",
+    },
+    {
+      billId: "senate_bill-9-119",
+      latest:
+        "Cloture on the motion to proceed to the measure not invoked in Senate by Yea-Nay Vote. 51 - 45. Record Vote Number: 100. (CR S1455-1456)",
+      status: "prov_kill_cloturefailed",
+    },
+    {
+      billId: "house_resolution-1430-119",
+      latest: "Laid on the table.",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "house_resolution-1377-119",
+      latest:
+        "UNANIMOUS CONSENT REQUEST - Mr. Steil asked unanimous consent that H. Res. 1377 be laid on the table. Agreed to without objection.",
+      before: "Laid on the table.",
+      status: "fail_originating_house",
+    },
+  ])(
+    "evidence pass reads a bill its own chamber turned down long ago: $billId",
+    async ({ billId, latest, before, status }) => {
+      const [billType, number] = billId.split("-");
+      const bill = await seedBill({
+        billId,
+        billType,
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: latest,
+        latestActionDate: new Date("2025-03-03"),
+      });
+      const code = {
+        house_resolution: "hres",
+        senate_joint_resolution: "sjres",
+        senate_bill: "s",
+      }[billType];
+      const chamber = billType.startsWith("senate")
+        ? "Senate"
+        : "House floor actions";
+      server.use(
+        http.get(
+          `https://api.congress.gov/v3/bill/119/${code}/${number}/actions`,
+          () =>
+            HttpResponse.json({
+              actions: [latest, ...(before ? [before] : [])].map((text) =>
+                action("2025-03-03", text, chamber),
+              ),
+            }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe(status);
+    },
+  );
+
+  it.each([
+    {
+      billId: "house_bill-2312-119",
+      latest:
+        "POSTPONED PROCEEDINGS - Pursuant to clause 1(c) of rule XIX, the Chair announced that further proceedings on H.R. 2312 is postponed.",
+    },
+    {
+      billId: "senate_bill-4344-119",
+      latest:
+        "Cloture motion on the motion to proceed withdrawn by unanimous consent in Senate. (CR  S2249)",
+    },
+  ])(
+    "evidence pass ignores a vote that was only put off: $billId",
+    async ({ billId, latest }) => {
+      await seedBill({
+        billId,
+        billType: billId.split("-")[0],
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: latest,
+        latestActionDate: new Date("2026-01-13"),
+      });
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(0);
+    },
+  );
+
+  it("evidence pass ignores a House committee letting go of a House bill", async () => {
+    await seedBill({
+      billId: "house_bill-33-118",
+      billType: "house_bill",
+      congressNumber: 118,
+      currentStatus: "introduced",
+      momentumTier: "DEAD",
+      latestActionText: "Committee on Ways and Means discharged.",
+      latestActionDate: new Date("2024-03-01"),
+    });
+    const body = await (await invokeCron(GET)).json();
+    expect(body.evidenceProcessed).toBe(0);
+  });
+
   it("evidence pass ignores a Senate bill's own 'read twice' introduction", async () => {
     await seedBill({
       billId: "senate_bill-32-118",
@@ -1196,6 +1792,11 @@ describe("GET /api/cron/backfill-bill-actions", () => {
   it("adds only the actions it doesn't already have", async () => {
     const bill = await seedPassedButStale();
     const db = getTestPrisma();
+    // Picked by the routine pass: the vote is in the actions stored below.
+    await db.bill.update({
+      where: { id: bill.id },
+      data: { momentumTier: "ACTIVE" },
+    });
     await db.billAction.createMany({
       data: [INTRODUCED, PASSED].map((a) => ({
         billId: bill.id,

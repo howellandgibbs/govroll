@@ -3,7 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { parseBillPath, billIdentifierFor } from "@/lib/bills/url";
 import { pickBillHeadline } from "@/lib/bill-headline";
 import { formatBillNumber } from "@/lib/bill-grouping";
-import { getStatusExplanation } from "@/lib/bill-helpers";
+import { getBillStage, routeDots, type RouteDot } from "@/lib/bill-stage";
 import { formatOrdinal } from "@/lib/parse-bill-citation";
 
 export const alt = "Govroll bill share";
@@ -39,8 +39,8 @@ function loadArchivoFont(): Promise<ArrayBuffer> {
   return archivoFont;
 }
 
-// Roll Call palette — the card uses sand/ink/sapphire only, plus the one
-// gold node on the route motif.
+// Roll Call palette — the card uses sand/ink/sapphire only, plus gold for the
+// stop a moving bill is at.
 const SAND = "#F2EDE3";
 const INK = "#14161C";
 const SAPPHIRE = "#4164FF";
@@ -72,37 +72,28 @@ function headlineFontSize(text: string): number {
   return 64;
 }
 
-/** Six-dot route motif: cleared sapphire stops, one gold "current" node,
- *  hollow (outlined) stops ahead. Purely decorative — no status encoding. */
-function RouteMotif() {
-  const dot = (key: number, style: React.CSSProperties) => (
-    <div
-      key={key}
-      style={{
-        display: "flex",
-        width: 18,
-        height: 18,
-        borderRadius: 9999,
-        ...style,
-      }}
-    />
-  );
+const DOT_STYLE: Record<RouteDot, React.CSSProperties> = {
+  cleared: { width: 18, height: 18, backgroundColor: SAPPHIRE },
+  current: { width: 26, height: 26, backgroundColor: GOLD },
+  ahead: { width: 18, height: 18, border: `3px solid ${SAPPHIRE}` },
+  dead: {
+    width: 18,
+    height: 18,
+    border: `3px solid ${SAPPHIRE}`,
+    opacity: 0.45,
+  },
+};
+
+/** The bill's own route, one dot a stop. */
+function Route({ dots }: { dots: RouteDot[] }) {
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 22 }}>
-      {dot(0, { backgroundColor: SAPPHIRE })}
-      {dot(1, { backgroundColor: SAPPHIRE })}
-      <div
-        style={{
-          display: "flex",
-          width: 26,
-          height: 26,
-          borderRadius: 9999,
-          backgroundColor: GOLD,
-        }}
-      />
-      {dot(3, { border: `3px solid ${SAPPHIRE}` })}
-      {dot(4, { border: `3px solid ${SAPPHIRE}` })}
-      {dot(5, { border: `3px solid ${SAPPHIRE}` })}
+    <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
+      {dots.map((dot, i) => (
+        <div
+          key={i}
+          style={{ display: "flex", borderRadius: 9999, ...DOT_STYLE[dot] }}
+        />
+      ))}
     </div>
   );
 }
@@ -131,6 +122,15 @@ export default async function OgImage({ params }: { params: Params }) {
           billType: true,
           congressNumber: true,
           currentStatus: true,
+          latestActionDate: true,
+          actions: {
+            select: {
+              actionDate: true,
+              chamber: true,
+              text: true,
+              actionType: true,
+            },
+          },
           title: true,
           popularTitle: true,
           shortTitle: true,
@@ -165,10 +165,8 @@ export default async function OgImage({ params }: { params: Params }) {
   const citation = bill.congressNumber
     ? `${identifier} · ${formatOrdinal(bill.congressNumber)} Congress`
     : identifier;
-  const statusLabel = getStatusExplanation(
-    bill.billType,
-    bill.currentStatus,
-  ).headline;
+  const stage = getBillStage(bill, bill.actions, []);
+  const dots = routeDots(bill.billType, stage);
 
   return new ImageResponse(
     <div
@@ -214,7 +212,7 @@ export default async function OgImage({ params }: { params: Params }) {
         {headline}
       </div>
 
-      {/* Route motif + status on the left, wordmark on the right */}
+      {/* Route + status on the left, wordmark on the right */}
       <div
         style={{
           display: "flex",
@@ -222,8 +220,8 @@ export default async function OgImage({ params }: { params: Params }) {
           alignItems: "center",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 36 }}>
-          <RouteMotif />
+        <div style={{ display: "flex", alignItems: "center", gap: 30 }}>
+          {dots.length > 0 && <Route dots={dots} />}
           <div
             style={{
               display: "flex",
@@ -232,7 +230,7 @@ export default async function OgImage({ params }: { params: Params }) {
               fontWeight: 800,
             }}
           >
-            {statusLabel}
+            {stage.explanation.headline}
           </div>
         </div>
         <div

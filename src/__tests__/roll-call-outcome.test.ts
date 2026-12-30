@@ -1,9 +1,7 @@
 /**
- * The roll-call vote card used to label any roll call where yea > nay as
- * "Passed". That's a factual error for motions that clear at a higher bar:
- * a 55-45 cloture (needs 60) or a 250-180 suspension (needs 2/3) both FAILED
- * but rendered as "Passed NN-NN". These tests pin the threshold logic that
- * fixes it — failed cloture/suspension must not read as Passed.
+ * What the vote card says about a roll call. The counts are real votes of the
+ * 119th Congress: the official result, and the member rows the site held for it
+ * in December 2026.
  */
 import { describe, it, expect } from "vitest";
 import { tallyRollCall, rollCallOutcome } from "@/lib/votes";
@@ -38,108 +36,142 @@ describe("tallyRollCall", () => {
 });
 
 describe("rollCallOutcome", () => {
-  const tally = (yea: number, nay: number, present = 0, notVoting = 0) => ({
-    yea,
-    nay,
-    present,
-    notVoting,
+  const rows = (yea: number, nay: number, present = 0, notVoting = 0) => [
+    { vote: "Yea", count: yea },
+    { vote: "Nay", count: nay },
+    { vote: "Present", count: present },
+    { vote: "Not Voting", count: notVoting },
+  ];
+  const official = (yeas: number, nays: number, carried: boolean) => ({
+    yeas,
+    nays,
+    present: null,
+    carried,
+    date: "2025-06-12",
   });
 
-  describe("cloture (three-fifths of the chamber, ~60)", () => {
-    it("a 55-45 cloture FAILED — must not read as Passed", () => {
-      const outcome = rollCallOutcome("cloture", tally(55, 45));
-      expect(outcome).toEqual({ kind: "verdict", result: "Failed" });
-      expect(outcome).not.toEqual({ kind: "verdict", result: "Passed" });
-    });
-
-    it("a 59-41 cloture still FAILED (one short of 60)", () => {
-      expect(rollCallOutcome("cloture", tally(59, 41))).toEqual({
-        kind: "verdict",
-        result: "Failed",
-      });
-    });
-
-    it("a 60-40 cloture cleared the 3/5 bar", () => {
-      expect(rollCallOutcome("cloture", tally(60, 40))).toEqual({
-        kind: "verdict",
-        result: "Passed",
-      });
-    });
-
-    it("counts present/not-voting toward the sworn-membership denominator", () => {
-      // 55 yea out of 100 recorded positions is still short of 60, even
-      // though only 90 cast a yea/nay.
-      expect(rollCallOutcome("cloture", tally(55, 35, 2, 8))).toEqual({
-        kind: "verdict",
-        result: "Failed",
-      });
-    });
-  });
-
-  describe("suspension / veto override (two-thirds of those voting)", () => {
-    it("a 250-180 suspension FAILED — must not read as Passed", () => {
-      const outcome = rollCallOutcome("passage_suspension", tally(250, 180));
-      expect(outcome).toEqual({ kind: "verdict", result: "Failed" });
-      expect(outcome).not.toEqual({ kind: "verdict", result: "Passed" });
-    });
-
-    it("a 290-140 suspension cleared two-thirds", () => {
-      expect(rollCallOutcome("passage_suspension", tally(290, 140))).toEqual({
-        kind: "verdict",
-        result: "Passed",
-      });
-    });
-
-    it("exactly two-thirds passes (286-143)", () => {
-      expect(rollCallOutcome("passage_suspension", tally(286, 143))).toEqual({
-        kind: "verdict",
-        result: "Passed",
-      });
-    });
-
-    it("a veto override uses the same two-thirds bar", () => {
-      expect(rollCallOutcome("veto_override", tally(250, 180))).toEqual({
-        kind: "verdict",
-        result: "Failed",
-      });
-      expect(rollCallOutcome("veto_override", tally(290, 140))).toEqual({
-        kind: "verdict",
-        result: "Passed",
-      });
-    });
-  });
-
-  describe("ordinary passage (simple majority)", () => {
-    it("yea > nay passes", () => {
-      expect(rollCallOutcome("passage", tally(220, 210))).toEqual({
-        kind: "verdict",
-        result: "Passed",
-      });
-    });
-
-    it("nay > yea fails", () => {
-      expect(rollCallOutcome("passage", tally(210, 220))).toEqual({
-        kind: "verdict",
-        result: "Failed",
-      });
-    });
-
-    it("a tie is reported as Tied, not Passed", () => {
-      expect(rollCallOutcome("passage", tally(215, 215))).toEqual({
-        kind: "verdict",
-        result: "Tied",
-      });
-    });
-  });
-
-  describe("ambiguous / non-passage motions are not given a verdict", () => {
-    it.each(["amendment", "procedural", "nomination", null, undefined])(
-      "category %s suppresses any pass/fail claim",
-      (category) => {
-        expect(rollCallOutcome(category, tally(230, 200))).toEqual({
-          kind: "raw",
+  describe("with the official result", () => {
+    it.each([
+      // [bill, chamber, our rows, official count, carried]
+      ["H.R. 4", "house", rows(211, 211, 0, 6), [214, 212], true],
+      ["H.J.Res. 130", "house", rows(212, 212, 0, 6), [214, 212], true],
+      ["H.R. 4553", "house", rows(212, 213, 0, 3), [214, 213], true],
+      ["S.J.Res. 49", "senate", rows(49, 48, 0, 2), [49, 49], false],
+      ["S.J.Res. 82", "senate", rows(50, 49), [50, 50], false],
+      // Not a tie: the Vice President's vote is in the official count.
+      ["H.R. 1", "senate", rows(49, 50), [51, 50], true],
+      // A majority, but the Senate had agreed it would take 60.
+      ["H.R. 5371", "senate", rows(54, 45), [55, 45], false],
+    ] as const)(
+      "%s reports what the clerk wrote, not our count",
+      (_bill, chamber, votes, [yeas, nays], carried) => {
+        const outcome = rollCallOutcome({
+          chamber,
+          category: "passage",
+          votes: [...votes],
+          result: official(yeas, nays, carried),
+        });
+        expect(outcome).toMatchObject({
+          result: carried ? "Passed" : "Failed",
+          tally: { yea: yeas, nay: nays },
         });
       },
     );
+
+    it("adds who was absent when our rows match the official count", () => {
+      // H.R. 4758. The House's clerk gives the members present.
+      expect(
+        rollCallOutcome({
+          chamber: "house",
+          category: "passage",
+          votes: rows(210, 199, 1, 22),
+          result: { ...official(210, 199, true), present: 1 },
+        })?.tally,
+      ).toEqual({ yea: 210, nay: 199, present: 1, notVoting: 22 });
+      // H.R. 6500. The Senate's doesn't, so they come from our rows.
+      expect(
+        rollCallOutcome({
+          chamber: "senate",
+          category: "passage",
+          votes: rows(90, 6, 1, 3),
+          result: official(90, 6, true),
+        })?.tally,
+      ).toEqual({ yea: 90, nay: 6, present: 1, notVoting: 3 });
+    });
+
+    it("leaves absences out when votes are missing, as some of them may be", () => {
+      // H.R. 1's first passage.
+      expect(
+        rollCallOutcome({
+          chamber: "house",
+          category: "passage",
+          votes: rows(212, 213, 1, 2),
+          result: { ...official(215, 214, true), present: 1 },
+        })?.tally,
+      ).toEqual({ yea: 215, nay: 214, present: 1, notVoting: 0 });
+    });
+  });
+
+  describe("until the official result has been read", () => {
+    const from = (
+      chamber: string,
+      category: string,
+      votes: ReturnType<typeof rows>,
+    ) => rollCallOutcome({ chamber, category, votes })?.result ?? null;
+
+    it("goes by our rows when they settle it", () => {
+      expect(from("house", "passage", rows(231, 196, 0, 4))).toBe("Passed");
+      expect(from("house", "passage", rows(188, 239, 0, 4))).toBe("Failed");
+      expect(from("senate", "passage", rows(72, 26, 0, 2))).toBe("Passed");
+    });
+
+    it("holds the fast track and an override to two-thirds", () => {
+      expect(from("house", "passage_suspension", rows(250, 175, 0, 6))).toBe(
+        "Failed",
+      );
+      expect(from("house", "passage_suspension", rows(405, 5, 0, 20))).toBe(
+        "Passed",
+      );
+      expect(from("house", "veto_override", rows(236, 177, 0, 18))).toBe(
+        "Failed",
+      );
+      expect(from("senate", "veto_override", rows(98, 1, 0, 1))).toBe("Passed");
+    });
+
+    it("says nothing when the members missing could have changed it", () => {
+      // H.R. 4 and H.J.Res. 130, which passed, and H.Con.Res. 68, which tied.
+      expect(from("house", "passage", rows(211, 211, 0, 6))).toBeNull();
+      expect(from("house", "passage", rows(212, 212, 0, 6))).toBeNull();
+      expect(from("house", "passage", rows(215, 215, 0, 1))).toBeNull();
+    });
+
+    it("says nothing about a close Senate vote", () => {
+      // The Vice President carried H.R. 1. H.R. 5371 needed 60.
+      expect(from("senate", "passage", rows(50, 50))).toBeNull();
+      expect(from("senate", "passage", rows(55, 45))).toBeNull();
+    });
+
+    it("gives no count when much of the record is missing", () => {
+      // From 2024: H.R. 8281 passed 221-198 and H.R. 82 passed 327-75.
+      expect(from("house", "passage", rows(0, 103, 0, 8))).toBeNull();
+      expect(from("house", "passage_suspension", rows(25, 70, 1, 14))).toBe(
+        null,
+      );
+      // Not in doubt, but 67 members short.
+      expect(from("house", "passage_suspension", rows(324, 2, 1, 41))).toBe(
+        null,
+      );
+      expect(from("senate", "passage", rows(86, 1, 0, 1))).toBeNull();
+    });
+  });
+
+  it("copes with a chamber it doesn't know", () => {
+    expect(
+      rollCallOutcome({
+        chamber: null,
+        category: "passage",
+        votes: rows(300, 100),
+      }),
+    ).toBeNull();
   });
 });

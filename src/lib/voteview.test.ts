@@ -125,7 +125,6 @@ describe("parseVoteviewRollCall", () => {
     expect(rc).toMatchObject({
       chamber: "senate",
       congress: 119,
-      year: 2026,
       rollCallNumber: 182,
       billId: "house_bill-6644-119",
       // From the full question text: a motion to concur is final passage,

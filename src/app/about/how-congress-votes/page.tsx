@@ -110,10 +110,12 @@ export default function HowCongressVotesPage() {
           </li>
         </ul>
         <p className="text-ink-muted text-base leading-relaxed">
-          Because each procedural motion means something different, Govroll
-          labels these votes as &quot;on a procedural step&quot; rather than
-          guessing what the motion implied. The vote itself is real — it&apos;s
-          the interpretation that needs care.
+          Because each procedural motion means something different, Govroll says
+          what a vote was on, such as &quot;to end debate (cloture)&quot; or
+          &quot;to set it aside (table).&quot; When our record doesn&apos;t say,
+          the label is &quot;on a procedural step&quot; rather than a guess at
+          what the motion implied. The vote itself is real — it&apos;s the
+          interpretation that needs care.
         </p>
       </section>
 
@@ -125,6 +127,8 @@ export default function HowCongressVotesPage() {
           might show &quot;enacted&quot; at the top but no individual votes from
           your representatives. It doesn&apos;t mean they skipped the vote. It
           means the vote method Congress chose didn&apos;t record names.
+          Govroll&apos;s own record of who voted how starts in 2024, so for an
+          older bill it can also mean we don&apos;t have the vote.
         </p>
         <p className="text-ink-muted text-base leading-relaxed">
           Govroll is working on showing more signals — did your representative
@@ -136,22 +140,31 @@ export default function HowCongressVotesPage() {
 
       <section className="space-y-3">
         <h2 className="text-xl font-semibold">
-          Did not vote vs. no recorded vote
+          When there&apos;s no Yes or No
         </h2>
         <p className="text-ink-muted text-base leading-relaxed">
-          These sound similar but are different:
+          These labels sound similar but are different:
         </p>
         <ul className="text-ink-muted list-disc space-y-2 pl-5 text-base leading-relaxed">
           <li>
-            <strong className="text-ink">Did not vote</strong> — the chamber
-            held a recorded roll call and your representative wasn&apos;t
-            present (or was present but didn&apos;t cast a vote). This is an
-            individual fact about them.
+            <strong className="text-ink">Not voting</strong> — the chamber held
+            a recorded vote and the official record lists your representative as
+            absent. This is an individual fact about them.
           </li>
           <li>
-            <strong className="text-ink">No recorded vote</strong> — the chamber
-            didn&apos;t hold a roll call at all. This is a fact about how the
-            bill was passed, not about your representative.
+            <strong className="text-ink">Present</strong> — they were there and
+            voted neither yes nor no.
+          </li>
+          <li>
+            <strong className="text-ink">No vote on record</strong> — we have no
+            vote from them on this bill, usually because they weren&apos;t in
+            Congress yet. It doesn&apos;t mean they skipped it.
+          </li>
+          <li>
+            <strong className="text-ink">No record</strong> — the chamber agreed
+            to the bill without recording names, or we don&apos;t have a record
+            of how it did. This is a fact about how the bill was passed, not
+            about your representative.
           </li>
         </ul>
       </section>

@@ -3,11 +3,8 @@ import { generateBillExplainer } from "../lib/ai";
 import { recordSpend } from "../lib/budget";
 import { assertAiEnabled, AiDisabledError } from "../lib/ai-gate";
 import { createStandalonePrisma } from "../lib/prisma-standalone";
-import {
-  getBillTypeInfo,
-  getEffectiveStatus,
-  getStatusExplanation,
-} from "../lib/bill-helpers";
+import { getBillTypeInfo } from "../lib/bill-helpers";
+import { getBillStage } from "../lib/bill-stage";
 
 const prisma = createStandalonePrisma();
 
@@ -55,6 +52,8 @@ export async function generateBillExplainersFunction(
         billType: true,
         shortText: true,
         currentStatus: true,
+        congressNumber: true,
+        latestActionDate: true,
         aiShortDescription: true,
         aiSummaryVersionId: true,
         actions: {
@@ -127,21 +126,7 @@ export async function generateBillExplainersFunction(
       }
 
       const typeInfo = getBillTypeInfo(bill.billType);
-      const effectiveStatus = getEffectiveStatus(
-        bill.billType,
-        bill.currentStatus,
-        bill.actions.map((a) => ({
-          actionDate: a.actionDate,
-          chamber: a.chamber ?? null,
-          text: a.text,
-          actionType: a.actionType ?? null,
-        })),
-        bill.textVersions,
-      );
-      const statusExplanation = getStatusExplanation(
-        bill.billType,
-        effectiveStatus,
-      );
+      const stage = getBillStage(bill, bill.actions, bill.textVersions);
 
       try {
         const result = await generateBillExplainer({
@@ -150,7 +135,7 @@ export async function generateBillExplainersFunction(
           versionType,
           crsSummary: bill.shortText,
           billTypeLabel: typeInfo.label,
-          statusHeadline: statusExplanation.headline,
+          statusHeadline: stage.explanation.headline,
         });
 
         await prisma.bill.update({

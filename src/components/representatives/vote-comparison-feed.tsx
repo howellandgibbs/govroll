@@ -10,7 +10,7 @@ import {
   isNoVote,
   normalizeRepVote,
   voteCategoryLabel,
-  isPassageCategory,
+  voteContextLabel,
 } from "@/lib/votes";
 import { groupVotesByBill, type BillVoteGroup } from "@/lib/vote-grouping";
 
@@ -57,6 +57,8 @@ function formatDate(iso: string): string {
     month: "short",
     day: "numeric",
     year: "numeric",
+    // Votes are stored in Washington time, written as if it were UTC.
+    timeZone: "UTC",
   });
 }
 
@@ -88,7 +90,7 @@ function BillRow({ group }: { group: BillVoteGroup }) {
   const { primary, votes, alignment, hasMixedStances, userVote } = group;
   const hasMore = votes.length > 1;
 
-  const primaryIsPassage = isPassageCategory(primary.category);
+  const voteContext = voteContextLabel(primary.category);
 
   return (
     <div className="border-rule bg-paper border p-4">
@@ -104,12 +106,10 @@ function BillRow({ group }: { group: BillVoteGroup }) {
             <span className="tabular-nums">
               {formatDate(rowDateIso(group))}
             </span>
-            {!primaryIsPassage && (
+            {voteContext && (
               <>
                 <span aria-hidden>·</span>
-                <span className="italic">
-                  {voteCategoryLabel(primary.category).toLowerCase()} vote
-                </span>
+                <span className="italic">{voteContext}</span>
               </>
             )}
             {hasMixedStances && (

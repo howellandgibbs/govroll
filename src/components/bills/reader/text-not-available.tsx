@@ -3,10 +3,9 @@ import { billHref, congressGovBillTextUrl } from "@/lib/bills/url";
 
 /**
  * Friendly state for when a bill has no usable text yet (and therefore
- * nothing to render in the reader). The page-level RSC is responsible
- * for kicking off `maybeFetchBillTextInBackground` so a refresh in a
- * minute or two will likely succeed; here we just explain and offer
- * the user a path back to the engagement page.
+ * nothing to render in the reader). backfill-bill-text stores the text once
+ * Congress publishes it, which in December 2026 took up to three weeks; here
+ * we just explain and offer the user a path back to the engagement page.
  */
 export function TextNotAvailable({
   bill,
@@ -36,9 +35,9 @@ export function TextNotAvailable({
             Text not yet available
           </p>
           <p className="text-ink-muted mt-4 text-sm leading-relaxed">
-            Congress.gov has not published machine-readable text for this bill
-            in our system yet. We&apos;re fetching it in the background — check
-            back in a few minutes, or read the bill on Congress.gov directly.
+            We don&apos;t have this bill&apos;s text yet. Congress can take two
+            weeks or more to publish the text of a new bill, and we add it once
+            it&apos;s out. Congress.gov may have it before we do.
           </p>
         </div>
         <div className="mt-8 flex flex-wrap justify-center gap-3">

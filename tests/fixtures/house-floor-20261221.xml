@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<legislative_activity>
+<legislative_header>CURRENT HOUSE FLOOR PROCEEDINGS</legislative_header>
+<legislative_day date="20261221" previous-legislative-day-convened="20261217T09:00:00">LEGISLATIVE DAY OF DECEMBER 21, 2026 </legislative_day>
+<legislative_congress congress="119" session="2"> 119TH CONGRESS - SECOND SESSION </legislative_congress>
+<language>en-us</language>
+<copyright>Pursuant to Title 17 Section 105 of the United States Code, this file is not subject to copyright protection and is in the public domain.</copyright>
+<pubDate>Thu, 24 Dec 2026 10:45:02 EST</pubDate>
+<floor_actions>
+<legislative_day_finished next-legislative-day-convenes="20261224T11:00">Yes</legislative_day_finished>
+<floor_action act-id="H61000" update-date-time="20261221T17:08" unique-id="50984">
+<action_time for-search="20261221T17:02:41">5:02:41 P.M. -</action_time>
+<action_description>
+The Speaker announced that the House do now adjourn pursuant to clause 13 of Rule I. The next meeting is scheduled for 11:00 a.m. on December 24, 2026.
+</action_description>
+</floor_action>
+<floor_action act-id="H41610" update-date-time="20261221T16:52" unique-id="50978">
+<action_time for-search="20261221T16:41:56">4:41:56 P.M. -</action_time>
+<action_item>H.R. 6504</action_item>
+<action_description>
+On motion that the House suspend the rules and agree to the Senate amendments Failed by the Yeas and Nays: (2/3 required): 182 - 150 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2026&amp;rollnumber=383">(Roll no. 383)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H37300" update-date-time="20261221T16:52" unique-id="50975">
+<action_time for-search="20261221T16:34:23">4:34:23 P.M. -</action_time>
+<action_item>S. 6088</action_item>
+<action_description>
+On motion to suspend the rules and pass the bill Agreed to by the Yeas and Nays: (2/3 required): 331 - 0 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2026&amp;rollnumber=382">(Roll no. 382)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H37300" update-date-time="20261221T16:52" unique-id="50972">
+<action_time for-search="20261221T16:26:48">4:26:48 P.M. -</action_time>
+<action_item>S. 2440</action_item>
+<action_description>
+On motion to suspend the rules and pass the bill Failed by the Yeas and Nays: (2/3 required): 159 - 173 <a rel="vote" href="http://clerk.house.gov/cgi-bin/vote.asp?year=2026&amp;rollnumber=381">(Roll no. 381)</a>.
+</action_description>
+</floor_action>
+<floor_action act-id="H20100" update-date-time="20261221T16:00" unique-id="50968">
+<action_time for-search="20261221T16:00:10">4:00:10 P.M. -</action_time>
+<action_description>
+The House convened, returning from a recess continuing the legislative day of December 21.
+</action_description>
+</floor_action>
+<floor_action act-id="H61000" update-date-time="20261221T13:58" unique-id="50965">
+<action_time for-search="20261221T13:58:19">1:58:19 P.M. -</action_time>
+<action_description>
+The Speaker announced that the House do now recess. The next meeting is subject to the call of the Chair.
+</action_description>
+</floor_action>
+<floor_action act-id="H20100" update-date-time="20261221T10:02" unique-id="50848">
+<action_time for-search="20261221T10:00:12">10:00:12 A.M. -</action_time>
+<action_description>
+The House convened, returning from a recess continuing the legislative day of December 21.
+</action_description>
+</floor_action>
+<floor_action act-id="H61000" update-date-time="20261221T09:10" unique-id="50841">
+<action_time for-search="20261221T09:09:52">9:09:52 A.M. -</action_time>
+<action_description>
+The Speaker announced that the House do now recess. The next meeting is subject to the call of the Chair.
+</action_description>
+</floor_action>
+<floor_action act-id="H20100" update-date-time="20261221T09:00" unique-id="50829">
+<action_time for-search="20261221T09:00:00">9:00:00 A.M. -</action_time>
+<action_description>
+The House convened, starting a new legislative day.
+</action_description>
+</floor_action>
+</floor_actions>
+</legislative_activity>

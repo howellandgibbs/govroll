@@ -11,6 +11,7 @@
  * substantive "passage" vote vs. a procedural step — since that vocabulary
  * shows up in alignment math, in UI labels, and in the AI prompt builder.
  */
+import type { RollCallResult, SetAsideMotion } from "./roll-call-result";
 
 export type NormalizedRepVote =
   | "Yes"
@@ -89,6 +90,19 @@ export function isPassageCategory(
 }
 
 /**
+ * Whether a roll call settled what became of a bill: one on passage, or one that
+ * put it aside instead. A motion to put it aside that failed settled nothing.
+ */
+export function settlesBill(rollCall: {
+  category: string | null;
+  /** Absent from responses sent before /api/votes had it. */
+  result?: Pick<RollCallResult, "carried" | "motion"> | null;
+}): boolean {
+  const { category, result } = rollCall;
+  return isPassageCategory(category) || !!(result?.motion && result.carried);
+}
+
+/**
  * Short, plain-English label for a GovTrack vote category. Used as the
  * row identity when distinguishing multiple roll calls on the same bill
  * — e.g. a budget bill with a passage vote, a cloture vote, and three
@@ -106,12 +120,53 @@ export function voteCategoryLabel(category: string | null | undefined): string {
       return "Cloture";
     case "amendment":
       return "Amendment";
+    // Older rows file any vote on such a resolution as "impeachment". What the
+    // House was deciding was whether to table it or send it to committee.
     case "procedural":
+    case "impeachment":
       return "Procedural";
+    case "recommit":
+      return "Motion to recommit";
     case "nomination":
       return "Nomination";
     default:
-      return "Vote";
+      return "Other vote";
+  }
+}
+
+/**
+ * What a vote was on, to set beside a member's Yes or No so that it isn't
+ * taken for their position on the bill. Null for passage, where it is theirs.
+ *
+ * The category is coarse, and this doesn't claim more than it says: a
+ * procedural vote may have been to take a bill up or to set it aside. When the
+ * bill's action log says which, that's passed as `motion` (roll-call-result).
+ */
+export function voteContextLabel(
+  category: string | null | undefined,
+  motion?: SetAsideMotion | null,
+): string | null {
+  if (motion === "table") return "to set it aside (table)";
+  if (motion === "refer") return "to send it to committee (refer)";
+  switch (category) {
+    case "passage":
+    case "passage_suspension":
+      return null;
+    case "veto_override":
+      return "to override the veto";
+    case "cloture":
+      return "to end debate (cloture)";
+    case "recommit":
+      return "to send it back to committee (recommit)";
+    case "amendment":
+      return "on an amendment";
+    case "nomination":
+      return "on a related nomination";
+    case "procedural":
+    case "impeachment":
+      return "on a procedural step";
+    default:
+      return "on a related question";
   }
 }
 
@@ -142,60 +197,68 @@ export function tallyRollCall(
   return tally;
 }
 
-/**
- * A resolved verdict means we know the motion's threshold and can say
- * whether it carried. `raw` means we deliberately decline to: the bar is
- * ambiguous or the vote isn't a verdict on the bill, so the UI should show
- * the bare tally instead of risking a wrong "Passed"/"Failed".
- */
-export type RollCallOutcome =
-  | { kind: "verdict"; result: "Passed" | "Failed" | "Tied" }
-  | { kind: "raw" };
+/** Everyone who can vote. The Senate's includes the Vice President, whose vote
+ *  breaks a tie and whom we don't store. */
+const VOTERS: Record<string, number> = { house: 435, senate: 101 };
+
+/** A roll call lists the absent members too, so apart from vacant seats it has
+ *  everyone. One that's further short than this is missing people's votes. */
+const MOST_VACANT = 0.05;
+
+/** Passing takes a majority. Under suspension of the rules, or over a veto, it
+ *  takes two-thirds of those voting. A tie falls short of both. */
+function carries(category: string | null, yea: number, nay: number): boolean {
+  return category === "passage" ? yea > nay : yea > 0 && yea >= 2 * nay;
+}
 
 /**
- * Decide how to describe a roll call's outcome from its GovTrack category
- * and tally. Different motions clear at different bars, so the bare
- * `yea > nay` heuristic the vote card used mislabels a 55-45 failed cloture
- * (needs 60) or a 250-180 failed suspension (needs 2/3) as "Passed":
+ * How a roll call on passage came out, and the count to show with it. Null when
+ * what we hold can't say.
  *
- * - `passage`: simple majority of those voting (yea > nay), with ties noted.
- * - `passage_suspension`, `veto_override`: two-thirds of those voting —
- *   yea must be at least twice the nays.
- * - `cloture`: three-fifths of the chamber's sworn membership (Senate Rule
- *   XXII — a fixed ~60 in a full Senate, not 3/5 of turnout). We approximate
- *   the sworn membership as every recorded position (yea/nay/present/not
- *   voting), so 3/5 of that total lands at ~60.
- *
- * Everything else — amendments, procedural motions, nominations, or an
- * unknown/missing category (e.g. a not-yet-backfilled roll call) — returns
- * `{ kind: "raw" }`. GovTrack gives no motion text and the threshold can't
- * be assumed, so claiming pass/fail would overclaim.
+ * The official result comes from the bill's action log. Until that has been
+ * read, our own rows can stand in, but they're often a few short, and those
+ * from 2024 far short. So they do only when nearly everyone is there and the
+ * people missing couldn't have changed the outcome.
  */
-export function rollCallOutcome(
-  category: string | null | undefined,
-  tally: RollCallTally,
-): RollCallOutcome {
-  const { yea, nay, present, notVoting } = tally;
+export function rollCallOutcome(rollCall: {
+  chamber: string | null;
+  category: string | null;
+  votes: { vote: string; count: number }[];
+  /** Absent from responses sent before /api/votes had it. */
+  result?: Pick<RollCallResult, "yeas" | "nays" | "present" | "carried"> | null;
+}): { result: "Passed" | "Failed"; tally: RollCallTally } | null {
+  const { chamber, category, result } = rollCall;
+  const held = tallyRollCall(rollCall.votes);
 
-  switch (category) {
-    case "passage": {
-      if (yea > nay) return { kind: "verdict", result: "Passed" };
-      if (nay > yea) return { kind: "verdict", result: "Failed" };
-      return { kind: "verdict", result: "Tied" };
-    }
-    case "passage_suspension":
-    case "veto_override": {
-      // Two-thirds of those voting: yea/(yea+nay) >= 2/3  ⟺  yea >= 2*nay.
-      const passed = yea > 0 && yea >= 2 * nay;
-      return { kind: "verdict", result: passed ? "Passed" : "Failed" };
-    }
-    case "cloture": {
-      // Three-fifths of all recorded positions ≈ 3/5 of the sworn chamber.
-      const chamber = yea + nay + present + notVoting;
-      const passed = chamber > 0 && yea * 5 >= chamber * 3;
-      return { kind: "verdict", result: passed ? "Passed" : "Failed" };
-    }
-    default:
-      return { kind: "raw" };
+  if (result) {
+    const complete =
+      held.yea === result.yeas &&
+      held.nay === result.nays &&
+      held.present === (result.present ?? held.present);
+    return {
+      result: result.carried ? "Passed" : "Failed",
+      tally: {
+        yea: result.yeas,
+        nay: result.nays,
+        present: result.present ?? (complete ? held.present : 0),
+        // The log doesn't count absent members, so this can only be ours.
+        notVoting: complete ? held.notVoting : 0,
+      },
+    };
   }
+
+  const voters = VOTERS[chamber ?? ""];
+  if (!voters) return null;
+  const { yea, nay, present, notVoting } = held;
+  const missing = Math.max(0, voters - (yea + nay + present + notVoting));
+  if (missing > voters * MOST_VACANT) return null;
+
+  const couldPass = carries(category, yea + missing, nay);
+  const couldFail =
+    !carries(category, yea, nay + missing) ||
+    // The Senate often agrees beforehand that a bill will need 60 votes. One of
+    // 2025's shutdown bills failed 55-45.
+    (chamber === "senate" && yea < 60);
+  if (couldPass && couldFail) return null;
+  return { result: couldPass ? "Passed" : "Failed", tally: held };
 }

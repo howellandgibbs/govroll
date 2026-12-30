@@ -1,4 +1,4 @@
-import { getBillTypeInfo, getStatusExplanation } from "@/lib/bill-helpers";
+import { getBillTypeInfo } from "@/lib/bill-helpers";
 import { parseSponsorString } from "@/lib/sponsor";
 
 import type {
@@ -45,7 +45,6 @@ export function ReaderHeaderMeta({
    */
   expandCollapseSlot: React.ReactNode;
 }) {
-  const statusInfo = getStatusExplanation(bill.billType, bill.currentStatus);
   const statusTone = toneForStatus(bill.currentStatus);
   const sponsor = parseSponsorString(bill.sponsor);
 
@@ -69,9 +68,9 @@ export function ReaderHeaderMeta({
       <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
         <span
           className={`inline-flex items-center border px-2.5 py-0.5 text-xs font-bold tracking-[0.1em] uppercase ${statusTone.pillClass}`}
-          title={statusInfo.detail}
+          title={bill.statusDetail}
         >
-          {statusInfo.headline}
+          {bill.statusHeadline}
         </span>
         {sponsor ? (
           <span className="text-ink-muted bill-prose-meta">

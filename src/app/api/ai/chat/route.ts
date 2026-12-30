@@ -20,6 +20,7 @@ import {
   type ChatIntentClassification,
 } from "@/lib/ai-intent-classifier";
 import { parseSectionsFromFullText } from "@/lib/bill-sections";
+import { getBillStage } from "@/lib/bill-stage";
 import {
   billHasEmbeddings,
   retrieveRelevantSections,
@@ -37,8 +38,18 @@ import {
 import { getCachedResponse, setCachedResponse } from "@/lib/ai-cache";
 import { reportError } from "@/lib/error-reporting";
 import { formatStreamErrorForClient } from "@/lib/ai-chat-stream-errors";
+import { memberTitle } from "@/lib/member-status";
 import { hasWhyIntent } from "@/lib/rep-mention";
-import { normalizeRepVote, isPassageCategory } from "@/lib/votes";
+import { partyLetter, seatCode } from "@/lib/representative-utils";
+import {
+  findRollCallResult,
+  readRollCallResults,
+} from "@/lib/roll-call-result";
+import {
+  isPassageCategory,
+  normalizeRepVote,
+  voteContextLabel,
+} from "@/lib/votes";
 
 /** Max characters allowed in a single user message. */
 const MAX_MESSAGE_LENGTH = 2000;
@@ -283,6 +294,7 @@ export async function POST(request: NextRequest) {
           billType: true,
           currentChamber: true,
           currentStatus: true,
+          congressNumber: true,
           introducedDate: true,
           shortText: true,
           sponsor: true,
@@ -295,12 +307,15 @@ export async function POST(request: NextRequest) {
           popularTitle: true,
           shortTitle: true,
           displayTitle: true,
+          // All of them, because the status is read out of them. Only the
+          // newest go in the prompt.
           actions: {
             orderBy: { actionDate: "desc" },
-            take: ACTION_HISTORY_LIMIT,
             select: {
               actionDate: true,
+              chamber: true,
               text: true,
+              actionType: true,
             },
           },
           cosponsors: {
@@ -356,6 +371,9 @@ export async function POST(request: NextRequest) {
 
     const rawText = latestVersion?.fullText || null;
     const allSections = rawText ? parseSectionsFromFullText(rawText) : null;
+    // The bill page's own words for where the bill stands. The stored status can
+    // be behind or wrong, and doesn't say when the bill's Congress has ended.
+    const stage = bill && getBillStage(bill, bill.actions, []);
     const metadata: BillMetadata | null = bill
       ? {
           sponsor: bill.sponsor,
@@ -376,27 +394,19 @@ export async function POST(request: NextRequest) {
           introducedDate: bill.introducedDate
             ? bill.introducedDate.toISOString().slice(0, 10)
             : null,
-          currentStatus: bill.currentStatus,
+          currentStatus:
+            stage &&
+            `${stage.explanation.headline}. ${stage.explanation.detail}`,
           actions: bill.actions
-            // Prisma gave us newest-first for the take limit; flip to
-            // chronological so the AI reads it as a timeline.
-            .slice()
+            // Prisma gave us newest-first; flip to chronological so the AI
+            // reads it as a timeline.
+            .slice(0, ACTION_HISTORY_LIMIT)
             .reverse()
             .map((a) => ({
               date: a.actionDate.toISOString().slice(0, 10),
               text: a.text,
             })),
-          cosponsors: bill.cosponsors.map((c) => {
-            const r = c.representative;
-            const titleBase = r.chamber === "Senate" ? "Sen." : "Rep.";
-            const district =
-              r.chamber === "Senate"
-                ? r.state
-                : r.district
-                  ? `${r.state}-${r.district}`
-                  : r.state;
-            return `${titleBase} ${r.firstName} ${r.lastName} (${r.party}-${district})`;
-          }),
+          cosponsors: bill.cosponsors.map((c) => memberLabel(c.representative)),
         }
       : null;
 
@@ -408,6 +418,7 @@ export async function POST(request: NextRequest) {
       repVoteContext = await resolveRepVoteContext(
         mentionedRepBioguideId,
         numericBillId,
+        bill?.actions ?? [],
         userMessageText,
       );
     }
@@ -781,22 +792,24 @@ function logClassifiedIntent(args: {
   }
 }
 
-/**
- * Look up the rep + their best vote on this bill, plus a "why" intent flag
- * derived from the user's message wording. Mirrors the prioritization in
- * `/api/representatives` (passage > uncategorized > procedural) so the
- * vote we surface to the prompt matches the vote shown in the rep card.
- *
- * Returns null when the rep doesn't exist or has no vote on this bill.
- * That keeps the prompt truthful — we'd rather omit the fact than inject
- * a fabricated "did not vote" line.
- */
-const NON_PASSAGE_AMENDMENT_LIKE = new Set([
-  "amendment",
-  "procedural",
-  "cloture",
-  "nomination",
-]);
+/** "Rep. Alexandria Ocasio-Cortez (D-NY-14)", "Former Sen. Laphonza Butler
+ *  (D-CA)". */
+function memberLabel(member: {
+  firstName: string;
+  lastName: string;
+  party: string;
+  state: string;
+  district: string | null;
+  chamber: string;
+}): string {
+  const { firstName, lastName, party, state, district, chamber } = member;
+  const seat = [partyLetter(party), seatCode(state, district)]
+    .filter(Boolean)
+    .join("-");
+  return [memberTitle(chamber), firstName, lastName, `(${seat})`]
+    .filter(Boolean)
+    .join(" ");
+}
 
 function chamberLabelForPrompt(chamber: string | null): string | null {
   if (!chamber) return null;
@@ -806,9 +819,20 @@ function chamberLabelForPrompt(chamber: string | null): string | null {
   return chamber;
 }
 
+/**
+ * Look up the rep + their vote on this bill, plus a "why" intent flag
+ * derived from the user's message wording. Picks the vote that
+ * `/api/representatives` does (the latest on passage, or else the latest of
+ * any kind), so the prompt and the rep card never disagree.
+ *
+ * Returns null when the rep doesn't exist or has no vote on this bill.
+ * That keeps the prompt truthful — we'd rather omit the fact than inject
+ * a fabricated "did not vote" line.
+ */
 async function resolveRepVoteContext(
   bioguideId: string,
   billId: number,
+  actions: { actionDate: Date; text: string }[],
   userMessageText: string,
 ): Promise<RepVoteContext | null> {
   const rep = await prisma.representative.findUnique({
@@ -824,14 +848,7 @@ async function resolveRepVoteContext(
   });
   if (!rep) return null;
 
-  type VoteRow = {
-    vote: string;
-    category: string | null;
-    rollCallNumber: number | null;
-    chamber: string | null;
-    votedAt: Date | null;
-  };
-  const allVotes = (await prisma.representativeVote.findMany({
+  const allVotes = await prisma.representativeVote.findMany({
     where: { billId, representative: { bioguideId } },
     orderBy: { votedAt: "desc" },
     select: {
@@ -841,45 +858,28 @@ async function resolveRepVoteContext(
       chamber: true,
       votedAt: true,
     },
-  })) as VoteRow[];
-
-  if (allVotes.length === 0) return null;
-
-  // Same prioritization as /api/representatives so the prompt fact and
-  // the on-page rep card never disagree.
-  const passage = allVotes.find((v: VoteRow) => isPassageCategory(v.category));
-  const uncategorized = allVotes.find((v: VoteRow) => !v.category);
-  const other = allVotes.find(
-    (v: VoteRow) =>
-      v.category &&
-      !isPassageCategory(v.category) &&
-      !NON_PASSAGE_AMENDMENT_LIKE.has(v.category),
-  );
-  const amendmentLike = allVotes.find(
-    (v: VoteRow) => v.category && NON_PASSAGE_AMENDMENT_LIKE.has(v.category),
-  );
-  const best = passage ?? uncategorized ?? other ?? amendmentLike ?? null;
+  });
+  const onPassage = allVotes.find((v) => isPassageCategory(v.category));
+  const best = onPassage ?? allVotes[0];
   if (!best) return null;
 
-  const titlePrefix = rep.chamber === "Senate" ? "Sen." : "Rep.";
-  const districtSuffix =
-    rep.chamber === "Senate"
-      ? rep.state
-      : rep.district
-        ? `${rep.state}-${rep.district}`
-        : rep.state;
-  const partyChar = rep.party?.charAt(0) ?? "";
-  const displayName = `${titlePrefix} ${rep.firstName} ${rep.lastName} (${partyChar}-${districtSuffix})`;
-
-  const isWhyIntent = hasWhyIntent(userMessageText);
+  const official = findRollCallResult(readRollCallResults(actions), best);
+  const vote = [
+    normalizeRepVote(best.vote),
+    voteContextLabel(best.category, official?.motion),
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return {
-    displayName,
-    voteLabel: normalizeRepVote(best.vote),
-    voteDate: best.votedAt ? best.votedAt.toISOString().slice(0, 10) : null,
+    displayName: memberLabel(rep),
+    // Or a yes to tabling the bill would be explained as a yes to the bill.
+    voteLabel: onPassage ? vote : `${vote}, not on the bill itself,`,
+    voteDate:
+      official?.date ?? best.votedAt?.toISOString().slice(0, 10) ?? null,
     chamber: chamberLabelForPrompt(best.chamber),
     rollCallNumber: best.rollCallNumber,
-    isWhyIntent,
+    isWhyIntent: hasWhyIntent(userMessageText),
   };
 }
 

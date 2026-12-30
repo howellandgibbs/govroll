@@ -2,7 +2,7 @@ import { after } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { fetchBillTextFunction } from "@/scripts/fetch-bill-text";
 import { parseBillIdentifier } from "@/lib/bills/url";
-import { getCurrentCongress } from "@/lib/momentum";
+import { oldestFollowedCongress } from "@/lib/stale-bill-content";
 import { cpuThrottledAfterResponse } from "@/lib/hosting";
 
 /**
@@ -17,23 +17,14 @@ const TRY_AGAIN_AFTER_MS = 60 * 60 * 1000; // 1 hour
 
 /**
  * How long the text backfill cron waits before re-trying a bill from a
- * Congress that has already ended. Such a bill's text is either published
- * already (and fetched on the first attempt) or never coming — pre-2003 bills
- * have no machine-readable text at all — so ~12.5k of them cycling through the
- * hourly queue, plus page views re-trying them hourly, burned ~1,700 fetch
- * attempts a day (each several Congress.gov calls on the shared 5k/hr key and
- * a dozen GovInfo probes) for nothing.
+ * Congress we no longer follow (oldestFollowedCongress). Such a bill's text is
+ * either published already (and fetched on the first attempt) or never coming —
+ * pre-2003 bills have no machine-readable text at all — so ~12.5k of them
+ * cycling through the hourly queue, plus page views re-trying them hourly,
+ * burned ~1,700 fetch attempts a day (each several Congress.gov calls on the
+ * shared 5k/hr key and a dozen GovInfo probes) for nothing.
  */
 export const ENDED_CONGRESS_TEXT_RETRY_DAYS = 180;
-
-/** True when the bill belongs to a Congress that has already ended. */
-export function isFromEndedCongress(
-  billId: string,
-  now: Date = new Date(),
-): boolean {
-  const parsed = parseBillIdentifier(billId);
-  return parsed !== null && parsed.congress < getCurrentCongress(now);
-}
 
 /**
  * If `bill` has no text and we haven't tried recently, kick off a fetch
@@ -41,9 +32,9 @@ export function isFromEndedCongress(
  * a background task on the same Vercel function instance (Fluid Compute)
  * without blocking the page render.
  *
- * Bills from an ended Congress get one attempt here, ever; after that the
- * backfill cron's slow lane (ENDED_CONGRESS_TEXT_RETRY_DAYS) owns retries.
- * Those page views are almost all crawlers sweeping the archive.
+ * Bills from a Congress we no longer follow get one attempt here, ever; after
+ * that the backfill cron's slow lane (ENDED_CONGRESS_TEXT_RETRY_DAYS) owns
+ * retries. Those page views are almost all crawlers sweeping the archive.
  *
  * Concurrency: we atomically "claim" the fetch by bumping the attempt
  * timestamp via updateMany WHERE the stale-timestamp predicate still
@@ -68,7 +59,12 @@ export function maybeFetchBillTextInBackground(bill: {
   // text to the hourly backfill-bill-text cron there.
   if (cpuThrottledAfterResponse()) return;
 
-  if (bill.textFetchAttemptedAt != null && isFromEndedCongress(bill.billId)) {
+  const congress = parseBillIdentifier(bill.billId)?.congress;
+  if (
+    bill.textFetchAttemptedAt != null &&
+    congress !== undefined &&
+    congress < oldestFollowedCongress()
+  ) {
     return;
   }
 

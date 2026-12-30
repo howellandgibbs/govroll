@@ -165,7 +165,7 @@ export function BillJourney({
         {steps.map((step, i) => (
           <div key={`${step.label}-${i}`} className="flex gap-3">
             {/* Track + node */}
-            <div className="flex w-5 flex-col items-center">
+            <div className="flex w-5 shrink-0 flex-col items-center">
               <div className="flex h-5 shrink-0 items-center">
                 <div
                   className={`shrink-0 rounded-full ${nodeClass(step.status)}`}

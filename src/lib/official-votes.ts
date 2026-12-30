@@ -11,6 +11,9 @@ import { isTransientCongressError, withRetry } from "./congress-api";
  *            and one XML per vote (voters carry LIS ids, mapped to bioguide via
  *            the Senate's own member roster).
  *
+ * Both file votes by session, and a `year` here is the year a session began
+ * in, not the year of the vote (see sessionYears).
+ *
  * Replaced GovTrack's /vote + /vote_voter API in Oct 2026, when govtrack.us
  * went behind a Cloudflare bot challenge that 403s every server-side client.
  * GovTrack built its vote data from these same files, so the parsing and the
@@ -42,13 +45,14 @@ const http = axios.create({
 });
 
 /** GET, retrying only transient failures: a refusal (senate.gov's WAF 403), a
- *  404 or a redirect is an answer, and asking again just repeats it. */
+ *  404 or a redirect is an answer, and asking again just repeats it. So is the
+ *  Clerk's 500 for a number it has no file for. */
 function get(url: string, config?: AxiosRequestConfig) {
   return withRetry(
     () => http.get<string>(url, config),
     2,
     1000,
-    isTransientCongressError,
+    (error) => isTransientCongressError(error) && !clerkCouldNotRead(error),
   );
 }
 
@@ -68,7 +72,6 @@ export interface ParsedVoter {
 export interface ParsedRollCall {
   chamber: VoteChamber;
   congress: number;
-  year: number;
   rollCallNumber: number;
   /**
    * US Eastern wall-clock time stored in UTC fields (19:05 ET → 19:05Z). That
@@ -306,7 +309,20 @@ function etWallClock(
   return new Date(Date.UTC(year, month, day, hour, minute));
 }
 
-/** Senate session for a calendar year: 2025 → 119th, session 1. */
+/**
+ * The sessions a vote on this ET day ("YYYY-MM-DD") can belong to, by the year
+ * each began in. A session runs from noon on Jan 3 to noon on the next Jan 3:
+ * the last votes of the one that began in 2012, House roll 659 and Senate vote
+ * 251, were cast on Jan 1, 2013. Jan 3 can have votes of both.
+ */
+export function sessionYears(day: string): number[] {
+  const year = Number(day.slice(0, 4));
+  const monthDay = day.slice(5);
+  if (monthDay < "01-03") return [year - 1];
+  return monthDay === "01-03" ? [year - 1, year] : [year];
+}
+
+/** The session that began in `year`: 2025 → 119th, session 1. */
 export function congressForYear(year: number): {
   congress: number;
   session: number;
@@ -321,8 +337,8 @@ export function congressForYear(year: number): {
 
 /**
  * Parse one Clerk roll-call file. Returns null when the body isn't a roll
- * call — the Clerk answers a not-yet-published roll number with a 200 and a
- * one-line error document, not a 404.
+ * call: until Dec 29 2026 the Clerk answered a number it had no file for with
+ * a 200 and a one-line error document.
  */
 export async function parseHouseRollCall(
   xml: string,
@@ -348,11 +364,6 @@ export async function parseHouseRollCall(
       `Unrecognized House roll-call XML (congress=${congress}, roll=${rollCallNumber})`,
     );
   }
-  const year = Number(y);
-
-  const category = text(meta["vote-desc"]).startsWith("Impeaching ")
-    ? "impeachment"
-    : voteCategory(text(meta["vote-question"]));
 
   const voters: ParsedVoter[] = list(root["vote-data"]?.["recorded-vote"]).map(
     (rv: any) => ({
@@ -367,30 +378,76 @@ export async function parseHouseRollCall(
   return {
     chamber: "house",
     congress,
-    year,
     rollCallNumber,
-    votedAt: etWallClock(year, month, Number(d), Number(hh), Number(mm)),
-    category,
+    votedAt: etWallClock(Number(y), month, Number(d), Number(hh), Number(mm)),
+    // Upstream files every vote described as "Impeaching …" under a category
+    // of its own. Most are motions to table or refer the resolution, so the
+    // question decides here, as it does for any other vote.
+    category: voteCategory(text(meta["vote-question"])),
     billId: houseLegisNumToBillId(text(meta["legis-num"]), congress),
     voters,
   };
 }
 
-/** Fetch roll call `n` of `year`; null when the Clerk hasn't published it. */
+/**
+ * Fetch roll call `n` of the session that began in `year`; null when the House
+ * hasn't taken it yet.
+ *
+ * The files come without a list (the Clerk's own is still on its old server,
+ * clerk.house.gov/evslegacy/2026/index.asp), so the newest vote is found by
+ * asking for the next number until there's no file for it. That's the end only
+ * if the number before has a file, the number after doesn't, and we hold no
+ * newer vote of that session (`newestHeld`). Before a session's first vote
+ * comes the last session's first, which shows that the Clerk is serving files
+ * at all. Otherwise an outage, an address that moved or a broken file would
+ * pass for the end.
+ */
 export async function fetchHouseRollCall(
   year: number,
   n: number,
+  newestHeld = 0,
 ): Promise<ParsedRollCall | null> {
+  const asked = await askClerk(year, n);
+  if (!(asked instanceof Error)) return asked;
+  if (n <= newestHeld) throw asked;
+  const before = await (n > 1 ? askClerk(year, n - 1) : askClerk(year - 1, 1));
+  const after = await askClerk(year, n + 1);
+  if (before instanceof Error || !(after instanceof Error)) throw asked;
+  return null;
+}
+
+/** A roll call, or the error that stands for "no file with that number": a
+ *  404, a document that isn't a roll call (the Clerk's answer until Dec 29
+ *  2026) or clerkCouldNotRead (since then). Any other failure is thrown. */
+async function askClerk(
+  year: number,
+  n: number,
+): Promise<ParsedRollCall | Error> {
   const url = `https://clerk.house.gov/evs/${year}/roll${String(n).padStart(3, "0")}.xml`;
   try {
-    const res = await get(url);
-    return parseHouseRollCall(res.data);
+    const { data } = await get(url);
+    return (
+      (await parseHouseRollCall(data)) ?? new Error(`${url} isn't a roll call`)
+    );
   } catch (error) {
-    if (axios.isAxiosError(error) && error.response?.status === 404) {
-      return null;
+    if (
+      axios.isAxiosError(error) &&
+      (error.response?.status === 404 || clerkCouldNotRead(error))
+    ) {
+      return error;
     }
     throw error;
   }
+}
+
+/** A 500 saying "The vote file could not be read. Please try again later.",
+ *  which the Clerk has sent since Dec 29 2026 for any number without a file. */
+function clerkCouldNotRead(error: unknown): boolean {
+  return (
+    axios.isAxiosError(error) &&
+    error.response?.status === 500 &&
+    /vote file could not be read/i.test(String(error.response.data))
+  );
 }
 
 // ── Senate ──────────────────────────────────────────────────────────────────
@@ -401,22 +458,40 @@ export interface SenateMenuEntry {
   date: string;
 }
 
-/** Parse the per-session vote menu (vote_menu_{congress}_{session}.xml). */
+/**
+ * Parse the vote menu (vote_menu_{congress}_{session}.xml) of the session that
+ * began in `year`. Asked for a session with no votes yet, senate.gov answers
+ * with its latest menu instead (on 2026-12-28 the 120th Congress's menu came
+ * back as the 119th's), so another session's menu counts as empty.
+ */
 export async function parseSenateVoteMenu(
   xml: string,
+  year: number,
 ): Promise<SenateMenuEntry[]> {
   const doc = await parseXml(xml);
   const summary = doc?.vote_summary;
-  const year = Number(text(summary?.congress_year));
-  if (!summary || !year) throw new Error("Unrecognized Senate vote menu XML");
-  return list(summary.votes?.vote).flatMap((v: any) => {
-    // vote_date is "30-Sep" — the year comes from the menu header.
+  const menuYear = Number(text(summary?.congress_year));
+  if (!summary || !menuYear) {
+    throw new Error("Unrecognized Senate vote menu XML");
+  }
+  if (menuYear !== year) return [];
+  const votes = list(summary.votes?.vote).flatMap((v: any) => {
     const [day, mon] = text(v?.vote_date).split("-");
     const month = monthIndex(mon ?? "");
     const voteNumber = Number(text(v?.vote_number));
     if (month === undefined || !voteNumber) return [];
-    const date = `${year}-${String(month + 1).padStart(2, "0")}-${day.padStart(2, "0")}`;
-    return [{ voteNumber, date }];
+    const monthDay = `${String(month + 1).padStart(2, "0")}-${day.padStart(2, "0")}`;
+    return [{ voteNumber, monthDay }];
+  });
+  // vote_date is "30-Sep", with no year. A session's last days are the first
+  // of the next January: its votes dated Jan 1 to 3 are from then if they are
+  // numbered after votes from the rest of the year.
+  const firstAfterJan3 = Math.min(
+    ...votes.filter((v) => v.monthDay > "01-03").map((v) => v.voteNumber),
+  );
+  return votes.map(({ voteNumber, monthDay }) => {
+    const nextYear = monthDay <= "01-03" && voteNumber > firstAfterJan3;
+    return { voteNumber, date: `${nextYear ? year + 1 : year}-${monthDay}` };
   });
 }
 
@@ -427,7 +502,7 @@ export async function fetchSenateVoteMenu(
   const url = `https://www.senate.gov/legislative/LIS/roll_call_lists/vote_menu_${congress}_${session}.xml`;
   try {
     const res = await get(url);
-    return parseSenateVoteMenu(res.data);
+    return parseSenateVoteMenu(res.data, year);
   } catch (error) {
     // A session with no votes yet (early January) has no menu.
     if (axios.isAxiosError(error) && error.response?.status === 404) return [];
@@ -499,7 +574,6 @@ export async function parseSenateRollCall(
   return {
     chamber: "senate",
     congress,
-    year,
     rollCallNumber,
     votedAt: etWallClock(year, month, Number(m[2]), hour, Number(m[5])),
     category: senateVoteCategory(question),
@@ -512,8 +586,8 @@ export async function parseSenateRollCall(
 const SENATE_VOTE_NOT_AVAILABLE = "roll-call-vote-not-available";
 
 /**
- * Fetch Senate vote `voteNumber` of `year`'s session; null when senate.gov
- * lists the vote but hasn't posted its file yet.
+ * Fetch Senate vote `voteNumber` of the session that began in `year`; null when
+ * senate.gov lists the vote but hasn't posted its file yet.
  *
  * senate.gov answers an unposted vote with a 301 to an HTML page
  * (/legislative/roll-call-vote-not-available.htm), so redirects aren't

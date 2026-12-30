@@ -1,290 +1,333 @@
 import { PrismaClient } from "@/generated/prisma/client";
-import { getHouseClerkSignal } from "./clerk-xml";
-import { getSenatePailSignal } from "./senate-pail";
-import { getVoteRecencySignal } from "./vote-recency";
+import { easternDay } from "@/lib/eastern-day";
+import { getHouseFloorReport } from "./clerk-xml";
+import { getSenateFloorReport } from "./senate-pail";
+import { getLastVoteAt } from "./vote-recency";
+import { getScheduleWindows } from "./calendar";
+import { formatDay, formatEtTime } from "./format";
 import {
-  getRecessToday,
-  getNextRecess,
-  nextInSessionDate,
-  type CalendarWindow,
-} from "./calendar";
-import { formatEtTime } from "./format";
-import type { Chamber, ChamberStatus, Signal } from "./types";
+  isRecess,
+  isSessionDay,
+  isWeekend,
+  nextRecess,
+  nextSessionDay,
+  OPENING_DAY,
+  OPENS_AT,
+  windowOn,
+  type ScheduleWindow,
+} from "./schedule";
+import type { Chamber, ChamberStatus, FloorReport, Meeting } from "./types";
 
-/**
- * Waterfall that merges four signals into a single ChamberStatus:
- *
- *   1. Live scraper   — clerk_xml (House) / senate_pail (Senate)
- *   2. Vote recency   — last roll-call timestamp from our own DB
- *   3. Calendar       — is today inside a published recess window?
- *   4. Weekend rule   — Sat/Sun with no other positive signal → recess
- *
- * Rules:
- *   - Any signal reporting `voting` (i.e. vote in the last 2h) wins and
- *     outranks everything else: roll-call recency is the most unambiguous
- *     proof the chamber is on the floor.
- *   - If calendar says we're inside a recess AND no live/vote signal says
- *     in_session/voting, status is `recess`. (Emergency sessions during a
- *     scheduled recess — rare but real — should be caught by either the
- *     live scraper or a vote signal; if both are absent, publishing
- *     "Recess" matches the published schedule and is the correct answer.)
- *   - If live scraper says in_session/pro_forma and we're not in a
- *     calendar recess, that wins over nothing.
- *   - Weekend fallback only kicks in when all other signals are silent,
- *     protecting against the common case of Saturday/Sunday with no votes
- *     and no scraper match.
- *   - If the live scraper reports no floor activity on a *scheduled* weekday
- *     (past the calendar-recess and weekend gates), that's `no_session` —
- *     "no session posted today," a single quiet day — not `recess`, which is
- *     reserved for published multi-day windows.
- *
- * Returned status always includes `lastCheckedAt = now`; the caller
- * persists it to CongressChamberStatus.
- */
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+
+/** The House was still sitting 92% of the time in the hour after a roll call
+ *  (2025-26 floor logs), and 69% in the second. */
+const VOTING_MS = HOUR_MS;
+
+/** How long to assume a meeting without business is still going on. Of the
+ *  House's 131 in 2025-26, half were over in three minutes and all but three
+ *  in 20. */
+const PRO_FORMA_MS = 20 * MINUTE_MS;
+
+export interface ChamberSources {
+  /** The chamber's own floor page, or null if it couldn't be read. */
+  floor: FloorReport | null;
+  lastVoteAt: Date | null;
+  /** Its published days off, for the whole year. */
+  windows: readonly ScheduleWindow[];
+}
+
 export async function computeChamberStatus(
   prisma: PrismaClient,
   chamber: Chamber,
   now: Date = new Date(),
 ): Promise<ChamberStatus> {
-  const [liveSignal, voteSignal, recessToday, nextRecess, nextSession] =
-    await Promise.all([
-      chamber === "house" ? getHouseClerkSignal(now) : getSenatePailSignal(now),
-      getVoteRecencySignal(prisma, chamber, now),
-      getRecessToday(prisma, chamber, now),
-      getNextRecess(prisma, chamber, now),
-      nextInSessionDate(prisma, chamber, now),
-    ]);
+  const [floor, lastVoteAt, windows] = await Promise.all([
+    chamber === "house" ? getHouseFloorReport(now) : getSenateFloorReport(now),
+    getLastVoteAt(prisma, chamber),
+    getScheduleWindows(prisma, chamber),
+  ]);
+  return resolveChamberStatus(chamber, { floor, lastVoteAt, windows }, now);
+}
 
-  // ── 1. Voting rule — any signal with `voting` status wins outright ─────
-  const votingSignal = pickVoting(liveSignal, voteSignal);
-  if (votingSignal) {
-    return shape({
-      chamber,
-      status: "voting",
-      detail: votingSignal.detail,
-      source: votingSignal.source,
-      lastActionAt: votingSignal.observedAt,
-      nextRecess,
-      now,
-    });
-  }
+/**
+ * What to say about a chamber right now.
+ *
+ * Its own floor page comes first: it knows when the chamber last met, whether
+ * it still is, and when it meets next. The published calendar says which days
+ * are for business, which the House's page never does. A meeting on any other
+ * day is almost always a pro forma session of a few minutes, so it's described
+ * as that and doesn't count as "back". A recent roll call beats both.
+ *
+ * Where nothing answers, this says "unknown" rather than guess.
+ */
+export function resolveChamberStatus(
+  chamber: Chamber,
+  { floor: report, lastVoteAt, windows }: ChamberSources,
+  now: Date,
+): ChamberStatus {
+  const today = easternDay(now);
+  const floor = settle(report, now);
+  const meeting = floor?.latest ?? null;
+  const next = floor?.next ?? null;
+  const floorSource = floor?.source ?? "none";
+  const name = chamber === "house" ? "The House" : "The Senate";
 
-  // ── 2. Live scraper wins over calendar when it reports positive state ──
-  if (liveSignal && liveSignal.status === "in_session") {
-    return shape({
-      chamber,
-      status: "in_session",
-      detail: liveSignal.detail,
-      source: liveSignal.source,
-      lastActionAt: liveSignal.observedAt,
-      nextRecess,
-      now,
-    });
-  }
-  if (liveSignal && liveSignal.status === "pro_forma") {
-    return shape({
-      chamber,
-      status: "pro_forma",
-      detail: liveSignal.detail,
-      source: liveSignal.source,
-      lastActionAt: liveSignal.observedAt,
-      nextRecess,
-      now,
-    });
-  }
-  // Chamber gaveled in earlier today and is done for the day. The most useful
-  // transition is "when do they convene next?" — same shape as recess, not
-  // "next recess" — so pass `nextSession` instead of `nextRecess`.
-  if (liveSignal && liveSignal.status === "adjourned_today") {
-    return shape({
-      chamber,
-      status: "adjourned_today",
-      detail: liveSignal.detail,
-      source: liveSignal.source,
-      lastActionAt: liveSignal.observedAt,
-      nextSession,
-      now,
-    });
-  }
-  // Chamber is scheduled to convene later today but hasn't gaveled in yet.
-  // (Past-due is handled upstream — the PAIL scraper promotes to in_session
-  // the moment the scheduled time elapses, so pre_session here is always
-  // strictly upcoming.) The convene moment IS the next transition —
-  // surfacing `nextSession` here would skip today and read as "Returns
-  // tomorrow" while the detail says "convenes today," contradicting itself.
-  if (liveSignal && liveSignal.status === "pre_session") {
-    return shape({
-      chamber,
-      status: "pre_session",
-      detail: null,
-      source: liveSignal.source,
-      lastActionAt: null,
-      scheduledConveneAt: liveSignal.scheduledConveneAt ?? null,
-      now,
-    });
-  }
+  const window = windowOn(windows, today);
+  const recess = window && isRecess(window) ? window : null;
+  const onBreak =
+    recess !== null || (isWeekend(today) && today !== OPENING_DAY);
+  const dayOff = isSessionDay(today, windows) === false;
 
-  // ── 3. Vote recency standing alone ─────────────────────────────────────
-  // No live signal; recent vote within 8h means they were/are in session.
-  // If we're also in a calendar recess, the vote is authoritative — but
-  // this branch only triggers outside recess, since the live scraper's
-  // recess verdict didn't block us here.
-  if (voteSignal && voteSignal.status === "in_session" && !recessToday) {
-    return shape({
-      chamber,
-      status: "in_session",
-      detail: voteSignal.detail,
-      source: voteSignal.source,
-      lastActionAt: voteSignal.observedAt,
-      nextRecess,
-      now,
-    });
-  }
-
-  // ── 4. Calendar recess ────────────────────────────────────────────────
-  if (recessToday) {
-    return shape({
-      chamber,
-      status: "recess",
-      detail: recessToday.label,
-      source: "calendar",
-      lastActionAt: null,
-      nextSession,
-      now,
-    });
-  }
-
-  // ── 5. Weekend ────────────────────────────────────────────────────────
-  // Prefer the plain-English weekend message over the scraper's 404 branch
-  // ("No floor proceedings published today") when we can tell it's a Sat/Sun
-  // from the wall clock. Citizens recognise "Weekend" without having to know
-  // what a floor proceeding is. Named weekend-spanning recesses have already
-  // been caught by step 4, so this only fires on between-week weekends.
-  if (isWeekendInEt(now)) {
-    return shape({
-      chamber,
-      status: "recess",
-      detail: "Weekend — chamber not in session",
-      source: "calendar",
-      lastActionAt: null,
-      nextSession,
-      now,
-    });
-  }
-
-  // ── 6. Live scraper found no session on a scheduled weekday ────────────
-  // We're past the calendar-recess gate (step 4) and the weekend gate (step
-  // 5), so per the published calendar today IS a scheduled session day — yet
-  // the live floor log doesn't list the chamber. That's "no session posted
-  // today" (a quiet Friday/Monday, or the Clerk/PAIL simply hasn't published
-  // yet), NOT a multi-day recess. Emitting `recess` here mislabels a routine
-  // quiet day as a District Work Period and pairs it with a "Returns Monday"
-  // that reads as if the chamber is away for a block. `no_session` keeps the
-  // scraper's honest detail but surfaces "Next session …" instead — and,
-  // ranked below `recess`, lets the *other* chamber's real recess headline
-  // the pill when they disagree (see resolve.ts PRIORITY).
-  if (liveSignal && liveSignal.status === "recess") {
-    return shape({
-      chamber,
-      status: "no_session",
-      detail: liveSignal.detail,
-      source: liveSignal.source,
-      lastActionAt: null,
-      nextSession,
-      now,
-    });
-  }
-
-  // ── 7. Give up honestly rather than lie ───────────────────────────────
-  return shape({
+  const say = (
+    status: ChamberStatus["status"],
+    detail: string | null,
+    source: ChamberStatus["source"],
+    rest: Partial<ChamberStatus> | null = null,
+  ): ChamberStatus => ({
     chamber,
-    status: "unknown",
-    detail: null,
-    source: "none",
+    status,
+    detail,
+    source,
     lastActionAt: null,
-    nextRecess,
-    now,
+    nextTransitionAt: null,
+    nextTransitionLabel: null,
+    scheduledConveneAt: null,
+    lastCheckedAt: now,
+    ...rest,
   });
-}
+  const returns = (verb = "Returns") =>
+    nextSession(floor, windows, today, verb);
 
-function pickVoting(...signals: (Signal | null)[]): Signal | null {
-  for (const s of signals) {
-    if (s && s.status === "voting") return s;
-  }
-  return null;
-}
-
-interface ShapeArgs {
-  chamber: Chamber;
-  status: ChamberStatus["status"];
-  detail: string | null;
-  source: ChamberStatus["source"];
-  lastActionAt: Date | null;
-  nextRecess?: CalendarWindow | null;
-  nextSession?: Date | null;
-  scheduledConveneAt?: Date | null;
-  now: Date;
-}
-
-function shape(args: ShapeArgs): ChamberStatus {
-  // When the chamber is currently between sessions ("in recess" or "done for
-  // the day"), the useful transition is "when do they next convene" — not
-  // "when's the next recess," which reads as a contradiction ("in recess …
-  // next recess tomorrow?"). For in-session / voting states, surface the
-  // upcoming recess instead. For `pre_session` the convene time itself is
-  // the next transition — bypass nextSession (which always skips today).
-  let nextTransitionAt: Date | null = null;
-  let nextTransitionLabel: string | null = null;
-
-  const isBetweenSessions =
-    args.status === "recess" ||
-    args.status === "adjourned_today" ||
-    args.status === "no_session";
-
-  if (args.status === "pre_session" && args.scheduledConveneAt) {
-    // pre_session implies the scheduled time is still in the future (the
-    // PAIL scraper promotes past-due to in_session). No "Was scheduled for"
-    // fallback needed — that label was the bug we just fixed.
-    nextTransitionAt = args.scheduledConveneAt;
-    nextTransitionLabel = `Convenes at ${formatEtTime(args.scheduledConveneAt)} ET`;
-  } else if (isBetweenSessions && args.nextSession) {
-    nextTransitionAt = args.nextSession;
-    // "Returns" implies the chamber left on a scheduled break; for a quiet
-    // session day (`no_session`) they never left, so "Next session" reads
-    // truer and doesn't dress a routine Friday up as a recess return.
-    const verb = args.status === "no_session" ? "Next session" : "Returns";
-    nextTransitionLabel = `${verb} ${formatReturns(args.nextSession, true)}`;
-  } else if (args.nextRecess) {
-    nextTransitionAt = args.nextRecess.startDate;
-    nextTransitionLabel = `Next recess ${formatReturns(args.nextRecess.startDate)} — ${args.nextRecess.label}`;
+  // ── 1. A roll call in the last hour, with no adjournment since ─────────
+  // Only votes on bills are stored, so it may not have been the last one.
+  if (
+    lastVoteAt &&
+    lastVoteAt <= now &&
+    now.getTime() - lastVoteAt.getTime() < VOTING_MS &&
+    easternDay(lastVoteAt) === today &&
+    !(meeting?.adjournedAt && meeting.adjournedAt >= lastVoteAt)
+  ) {
+    return say(
+      "voting",
+      `Roll call vote at ${formatEtTime(lastVoteAt)} ET`,
+      "vote_recency",
+      { lastActionAt: lastVoteAt, ...upcomingRecess(windows, today) },
+    );
   }
 
+  // ── 2. Sitting now ─────────────────────────────────────────────────────
+  if (meeting && !meeting.adjournedAt) {
+    const { convenedAt, proForma } = meeting;
+    const elapsed = now.getTime() - convenedAt.getTime();
+    if (proForma ?? (dayOff && elapsed < PRO_FORMA_MS)) {
+      return say(
+        "pro_forma",
+        offDayPlan(name, convenedAt, proForma),
+        floorSource,
+        { lastActionAt: convenedAt, ...returns() },
+      );
+    }
+    const convenedDay = easternDay(convenedAt);
+    return say(
+      "in_session",
+      `Convened ${convenedDay === today ? "" : `${formatDay(convenedDay)}, `}at ${formatEtTime(convenedAt)} ET`,
+      floorSource,
+      { lastActionAt: convenedAt, ...upcomingRecess(windows, today) },
+    );
+  }
+
+  // ── 3. Meeting later today ─────────────────────────────────────────────
+  if (next && easternDay(next.at) === today) {
+    const offDay = next.proForma ?? dayOff;
+    const plan = offDay ? offDayPlan(name, next.at, next.proForma) : null;
+    if (offDay && onBreak) return say("recess", plan, floorSource, returns());
+    return say(
+      "pre_session",
+      today === OPENING_DAY ? "The new Congress opens today" : plan,
+      floorSource,
+      {
+        scheduledConveneAt: next.at,
+        nextTransitionAt: next.at,
+        nextTransitionLabel: `Convenes at ${formatEtTime(next.at)} ET`,
+      },
+    );
+  }
+
+  // ── 4. Done for the day, or for good ───────────────────────────────────
+  if (meeting?.adjournedAt) {
+    const { convenedAt, adjournedAt, sineDie } = meeting;
+    const done = { lastActionAt: adjournedAt, ...returns() };
+    if (sineDie) {
+      return say(
+        "adjourned_sine_die",
+        `${name} has held its last meeting of this session of Congress`,
+        floorSource,
+        done,
+      );
+    }
+    if (easternDay(adjournedAt) === today) {
+      return meeting.proForma
+        ? say(
+            onBreak ? "recess" : "adjourned_today",
+            `${name} met briefly at ${formatEtTime(convenedAt)} ET today, with no roll call votes`,
+            floorSource,
+            done,
+          )
+        : say(
+            "adjourned_today",
+            `Adjourned at ${formatEtTime(adjournedAt)} ET`,
+            floorSource,
+            done,
+          );
+    }
+  }
+
+  // ── 5. Not meeting today ───────────────────────────────────────────────
+  if (recess) return say("recess", recess.label, "calendar", returns());
+  if (onBreak) {
+    return say(
+      "recess",
+      "Weekend — chamber not in session",
+      "calendar",
+      returns(),
+    );
+  }
+  // A day off inside a working week isn't a recess, and calling it one reads
+  // as if the chamber had left town.
+  if (window) {
+    return say("no_session", window.label, "calendar", returns("Next session"));
+  }
+  if (next) {
+    return say(
+      "no_session",
+      "No meeting scheduled today",
+      floorSource,
+      returns("Next session"),
+    );
+  }
+
+  return say("unknown", null, "none");
+}
+
+/** Two things the floor pages are slow to say, or don't. */
+function settle(floor: FloorReport | null, now: Date): FloorReport | null {
+  // The day a new Congress opens. Before noon only the old one's last minutes
+  // are left. From noon the new one is sitting, though the House's log can be
+  // late to show it and the Senate's page says nothing until it adjourns. With
+  // no page at all, that's only safe to say for an hour.
+  if (easternDay(now) === OPENING_DAY) {
+    if (now < OPENS_AT) {
+      return {
+        source: "calendar",
+        latest: null,
+        next: { at: OPENS_AT, proForma: false },
+      };
+    }
+    const shown = floor?.latest && floor.latest.convenedAt >= OPENS_AT;
+    if (!shown && (floor || now.getTime() - OPENS_AT.getTime() < HOUR_MS)) {
+      return {
+        source: "calendar",
+        latest: {
+          convenedAt: OPENS_AT,
+          adjournedAt: null,
+          proForma: false,
+          sineDie: false,
+        },
+        next: null,
+      };
+    }
+  }
+  // A pro forma session is over in minutes, but the Senate's page can take
+  // hours to say so (eleven of them on Nov 5, 2026).
+  const latest = floor?.latest;
+  if (
+    floor &&
+    latest?.proForma &&
+    !latest.adjournedAt &&
+    now.getTime() - latest.convenedAt.getTime() >= PRO_FORMA_MS
+  ) {
+    return { ...floor, latest: { ...latest, adjournedAt: latest.convenedAt } };
+  }
+  return floor;
+}
+
+/** A meeting today that isn't for business. The Senate's page calls it a pro
+ *  forma session; for the House there's only a calendar without votes to go
+ *  on, and on Dec 21, 2026 it held three anyway. */
+function offDayPlan(
+  name: string,
+  at: Date,
+  proForma: Meeting["proForma"],
+): string {
+  const time = `${formatEtTime(at)} ET today`;
+  return proForma
+    ? `${name} meets briefly at ${time}, with no votes planned`
+    : `${name} meets at ${time}; its calendar lists no votes`;
+}
+
+type NextTransition = Pick<
+  ChamberStatus,
+  "nextTransitionAt" | "nextTransitionLabel"
+>;
+
+/**
+ * When the chamber is next due to meet for business. Its page's next meeting
+ * counts if the Senate doesn't call it a pro forma session, or if the House's
+ * falls on a day its calendar gives to votes. Otherwise it's the calendar's
+ * next session day after that meeting.
+ */
+function nextSession(
+  floor: FloorReport | null,
+  windows: readonly ScheduleWindow[],
+  today: string,
+  verb: string,
+): NextTransition | null {
+  const next = floor?.next;
+  const nextDay = next ? easternDay(next.at) : today;
+  const forBusiness =
+    nextDay > today &&
+    (next?.proForma == null
+      ? isSessionDay(nextDay, windows) !== false
+      : !next.proForma);
+  let day = forBusiness ? nextDay : nextSessionDay(nextDay, windows);
+  // The old Congress's closing minutes don't put off the new one's opening.
+  if (today < OPENING_DAY && nextDay >= OPENING_DAY) day = OPENING_DAY;
+  if (!day) return null;
+  if (day === OPENING_DAY) {
+    return {
+      nextTransitionAt: OPENS_AT,
+      nextTransitionLabel: `New Congress convenes ${formatDay(day)}`,
+    };
+  }
+  // The page and the calendar can disagree: on Dec 20, 2026 the page had the
+  // Senate convening the next day, in a recess, without saying it was for a
+  // pro forma session. Then it's a session, but maybe not a return.
+  const onCalendar = isSessionDay(day, windows);
   return {
-    chamber: args.chamber,
-    status: args.status,
-    detail: args.detail,
-    source: args.source,
-    lastActionAt: args.lastActionAt,
-    nextTransitionAt,
-    nextTransitionLabel,
-    scheduledConveneAt: args.scheduledConveneAt ?? null,
-    lastCheckedAt: args.now,
+    nextTransitionAt: new Date(`${day}T00:00:00Z`),
+    nextTransitionLabel: `${onCalendar ? verb : "Next session"} ${formatDay(day)}`,
   };
 }
 
-function formatReturns(d: Date, withWeekday = false): string {
-  return new Intl.DateTimeFormat("en-US", {
+function upcomingRecess(
+  windows: readonly ScheduleWindow[],
+  today: string,
+): NextTransition | null {
+  const current = windowOn(windows, today);
+  const recess = nextRecess(today, windows);
+  // Sitting through what the calendar calls a recess: the one after it isn't
+  // the news.
+  if (!recess || (current && isRecess(current))) return null;
+  const start = new Date(`${recess.startDate}T00:00:00Z`);
+  const date = new Intl.DateTimeFormat("en-US", {
     timeZone: "UTC",
-    ...(withWeekday ? { weekday: "short" } : {}),
     month: "short",
     day: "numeric",
-  }).format(d);
-}
-
-function isWeekendInEt(now: Date): boolean {
-  const weekday = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    weekday: "short",
-  }).format(now);
-  return weekday === "Sat" || weekday === "Sun";
+  }).format(start);
+  return {
+    nextTransitionAt: start,
+    nextTransitionLabel: `Next recess ${date} — ${recess.label}`,
+  };
 }

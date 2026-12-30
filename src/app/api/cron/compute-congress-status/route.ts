@@ -9,16 +9,16 @@ import { CHAMBERS } from "@/lib/congress-session/types";
 /**
  * Recomputes "Is Congress working right now?" for both chambers.
  *
- * Waterfall (see src/lib/congress-session/compute.ts):
- *   1. Live House Clerk XML / Senate PAIL scrape
- *   2. Recent roll-call vote from our own DB (auth ground truth)
- *   3. Published recess calendar (seeded yearly)
+ * What decides (see src/lib/congress-session/compute.ts):
+ *   1. A roll call in the last hour, from our own DB
+ *   2. The chamber's own floor page (House Clerk XML / Senate PAIL)
+ *   3. Its published calendar (seeded yearly)
  *   4. Weekend fallback
  *
- * On the first run against a fresh DB the seed helper pops the known
- * 2026 recess windows into CongressRecess. Subsequent runs are no-ops.
+ * Each run first makes CongressRecess match the calendars in
+ * seed-calendar.ts, which writes nothing unless they changed.
  *
- * Invoked by GitHub Actions every 10 minutes. Idempotent.
+ * Runs every 30 minutes (src/lib/cron-schedule.ts). Idempotent.
  */
 
 export const maxDuration = 60;
@@ -80,7 +80,7 @@ export async function GET(request: Request) {
     return NextResponse.json({
       ok: true,
       ms,
-      seeded: seed.upserted,
+      seeded: seed,
       statuses: statuses.map((s) => ({
         chamber: s.chamber,
         status: s.status,

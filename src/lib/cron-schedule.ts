@@ -79,12 +79,9 @@ export const CRON_JOBS: readonly CronJobSpec[] = [
   { name: "compute-congress-status", everyMinutes: 30 },
   // 03:00 UTC daily.
   { name: "cleanup-expired-cache", everyMinutes: 1440, offsetMinutes: 180 },
-  // Mondays 10:00 UTC: four days and ten hours after the epoch's Thursday.
-  {
-    name: "fetch-representatives",
-    everyMinutes: 10_080,
-    offsetMinutes: 4 * 1440 + 600,
-  },
+  // As often as fetch-votes, which seats anybody new who has voted: the member
+  // they replaced leaves with this. Most runs find nothing to write.
+  { name: "fetch-representatives", everyMinutes: 60 },
   // Last, after the status chain, so it judges this hour's work, not last
   // hour's.
   { name: "ingest-health", everyMinutes: 60, after: ["compute-momentum"] },

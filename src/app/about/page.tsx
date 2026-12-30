@@ -62,8 +62,9 @@ export default function AboutPage() {
           </li>
           <li>
             <strong className="text-ink">Representative lookup</strong> uses
-            your address to identify your elected officials. Your address stays
-            on your device and is never sent to our servers.
+            your address to identify your elected officials. It goes to our
+            server and to the services that look up addresses, and we don&apos;t
+            save it in our database.
           </li>
         </ul>
       </section>

@@ -78,28 +78,91 @@ export interface MomentumResult {
 const DAY_MS = 86_400_000;
 
 /**
- * Current Congress number for a given date.
- *
- * Congress N runs Jan 3 of year (2*(N-1) + 1789) through Jan 3 of the next
- * odd year. 119th Congress: Jan 3 2025 → Jan 3 2027.
+ * When a Congress convenes: noon Eastern on Jan 3 of an odd year, which in
+ * January is always 17:00 UTC. The one before it is in session until that
+ * moment, and until then the President can still sign its bills.
  */
+export function getCongressStartDate(congress: number): Date {
+  return new Date(Date.UTC((congress - 1) * 2 + 1789, 0, 3, 17));
+}
+
+/** When a Congress ends, which is when the next one convenes. Before the 20th
+ *  Amendment, through the 72nd, that was on March 3. */
+export function getCongressEndDate(congress: number): Date {
+  const end = getCongressStartDate(congress + 1);
+  if (congress <= 72) end.setUTCMonth(2);
+  return end;
+}
+
+/** The Congress in session at a given time. The 119th runs from noon Eastern
+ *  on Jan 3 2025 to noon Eastern on Jan 3 2027. */
 export function getCurrentCongress(now: Date = new Date()): number {
-  let year = now.getUTCFullYear();
-  // If we're in the first 2 days of January of an odd year, the previous
-  // Congress is still technically in session.
-  if (year % 2 === 1 && now.getUTCMonth() === 0 && now.getUTCDate() < 3) {
-    year -= 1;
-  }
-  const startYear = year % 2 === 1 ? year : year - 1;
-  return Math.floor((startYear - 1789) / 2) + 1;
+  const year = now.getUTCFullYear();
+  const oddYear = year % 2 === 1 ? year : year - 1;
+  const congress = (oddYear - 1789) / 2 + 1;
+  return now < getCongressStartDate(congress) ? congress - 1 : congress;
+}
+
+/** Whole days since a Congress ended, or null while it's in session. */
+export function daysSinceCongressEnded(
+  congress: number | null,
+  now: Date = new Date(),
+): number | null {
+  if (congress === null || congress >= getCurrentCongress(now)) return null;
+  return Math.floor(
+    (now.getTime() - getCongressEndDate(congress).getTime()) / DAY_MS,
+  );
 }
 
 /**
- * Date the given Congress ends (Jan 3 of the next odd year after it starts).
+ * How long after a Congress ends its last bills can still become law. The
+ * President has ten days, not counting Sundays, from when a bill arrives, and
+ * some arrive after Congress has gone: the 118th's Social Security Fairness Act
+ * was signed two days after it ended. The rest is for the record to catch up,
+ * which takes up to a week.
  */
-export function getCongressEndDate(congress: number): Date {
-  const startYear = (congress - 1) * 2 + 1789;
-  return new Date(Date.UTC(startYear + 2, 0, 3));
+const LATE_SIGNING_DAYS = 30;
+
+/**
+ * The day a bill's Congress ended, if that's what stopped it. Null for a bill
+ * that can still move, and for one that had already finished.
+ */
+export function stoppedByCongressEnd(
+  status: string,
+  congress: number | null,
+  now: Date = new Date(),
+): Date | null {
+  const days = daysSinceCongressEnded(congress, now);
+  if (congress === null || days === null) return null;
+  if (
+    status.startsWith("enacted_") ||
+    status === "passed_simpleres" ||
+    status === "passed_concurrentres"
+  ) {
+    return null;
+  }
+  const withPresident =
+    status === "passed_bill" || status.startsWith("conference_");
+  if (withPresident && days <= LATE_SIGNING_DAYS) return null;
+  return getCongressEndDate(congress);
+}
+
+/** Why a bill is dead once its Congress has ended. For most, time ran out; one
+ *  that was vetoed or voted down for good had already stopped. No reason for
+ *  one its own chamber failed: some were set aside without a vote, so "Failed"
+ *  is all that's true of every one. */
+export function deathAtCongressEnd(status: string): DeathReason {
+  if (status === "prov_kill_veto" || status === "vetoed_pocket") {
+    return "VETOED";
+  }
+  if (
+    status.startsWith("fail_second_") ||
+    status.startsWith("vetoed_override_fail_")
+  ) {
+    return "FAILED_VOTE";
+  }
+  if (status.startsWith("fail_originating_")) return null;
+  return "CONGRESS_ENDED";
 }
 
 /**
@@ -220,7 +283,6 @@ function statusFloor(status: string): number {
   if (status === "reported") return 18;
   if (status === "introduced") return 8;
   if (status.startsWith("prov_kill_")) return 3; // stalled, not dead
-  if (status.startsWith("fail_originating_")) return 2; // can revive via companion
   return 5;
 }
 
@@ -286,26 +348,17 @@ export function computeMomentum(
     return { score, tier: "ENACTED", daysSinceLastAction, deathReason: null };
   }
 
-  // Prior Congress: constitutionally dead, bills do not carry over.
-  if (priorCongress) {
-    return {
-      score: 0,
-      tier: "DEAD",
-      daysSinceLastAction,
-      deathReason: "CONGRESS_ENDED",
-    };
-  }
-
-  // Terminal failures: cleared second chamber failing, pocket veto, failed override.
+  // Terminal failures: turned down by either chamber, pocket veto, failed
+  // override.
   if (
-    inputs.currentStatus.startsWith("fail_second_") ||
+    inputs.currentStatus.startsWith("fail_") ||
     inputs.currentStatus.startsWith("vetoed_override_fail_")
   ) {
     return {
       score: 0,
       tier: "DEAD",
       daysSinceLastAction,
-      deathReason: "FAILED_VOTE",
+      deathReason: deathAtCongressEnd(inputs.currentStatus),
     };
   }
   if (inputs.currentStatus === "vetoed_pocket") {
@@ -314,6 +367,20 @@ export function computeMomentum(
       tier: "DEAD",
       daysSinceLastAction,
       deathReason: "VETOED",
+    };
+  }
+
+  // Prior Congress: constitutionally dead, bills do not carry over. One that
+  // reached the President in time can still be signed for a few days.
+  if (
+    priorCongress &&
+    stoppedByCongressEnd(inputs.currentStatus, inputs.congressNumber, now)
+  ) {
+    return {
+      score: 0,
+      tier: "DEAD",
+      daysSinceLastAction,
+      deathReason: deathAtCongressEnd(inputs.currentStatus),
     };
   }
 

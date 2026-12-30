@@ -54,6 +54,9 @@ export interface ReaderBillMeta {
   billType: string;
   /** GovTrack-style status key (e.g. "enacted_signed", "pass_over_senate"). */
   currentStatus: string;
+  /** What that means, for the label and its tooltip. */
+  statusHeadline: string;
+  statusDetail: string;
   /** Raw Congress.gov sponsor string, e.g. "Sen. Cornyn, John [R-TX]". */
   sponsor: string | null;
   /** Short display number, e.g. "S. 3706" or "H.R. 1234". */

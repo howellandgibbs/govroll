@@ -5,7 +5,7 @@ import { Phone, ExternalLink } from "lucide-react";
 import type { RepresentativeWithVote } from "@/types";
 import { partyLetter } from "@/lib/representative-utils";
 import { RepPhoto } from "@/components/representatives/rep-photo";
-import { normalizeRepVote } from "@/lib/votes";
+import { normalizeRepVote, voteContextLabel } from "@/lib/votes";
 
 const NO_VOTE_SENTINEL = "No vote recorded";
 
@@ -18,6 +18,13 @@ function voteBadgeClass(vote: string): string {
   if (v === "No") return "text-ink bg-vote-nay-soft";
   if (v === "Present") return "text-ink bg-vote-present-soft";
   return "text-ink-muted bg-muted";
+}
+
+/** What the vote was on, unless that was passage. Without it, a Yes to setting
+ *  a bill aside would read as a Yes to the bill. */
+function voteContext(rep: RepresentativeWithVote): string | null {
+  if (rep.vote === NO_VOTE_SENTINEL) return null;
+  return voteContextLabel(rep.voteCategory, rep.voteMotion);
 }
 
 interface RepActionCardProps {
@@ -98,7 +105,9 @@ function PromotedRep({
   isWhyIntent: boolean;
 }) {
   const hasVote = rep.vote !== NO_VOTE_SENTINEL;
-  const voteLabel = hasVote ? normalizeRepVote(rep.vote) : null;
+  const voteLabel = hasVote
+    ? [normalizeRepVote(rep.vote), voteContext(rep)].filter(Boolean).join(" ")
+    : null;
   const repHref = `/representatives/${rep.slug || rep.bioguideId}`;
 
   const ctaCopy = (() => {
@@ -135,14 +144,14 @@ function PromotedRep({
             <p className="text-ink truncate text-sm font-semibold">
               {rep.firstName} {rep.lastName}
             </p>
-            <p className="text-ink-muted flex min-w-0 items-center gap-1.5 text-xs">
+            <p className="text-ink-muted flex min-w-0 items-start gap-1.5 text-xs">
               <span className="party-node party-node--sm" aria-hidden>
                 {partyLetter(rep.party)}
               </span>
               <span className="sr-only">
                 {rep.party.replace("Democratic", "Democrat")},
               </span>
-              <span className="truncate">
+              <span className="mt-px">
                 {rep.state}
                 {rep.district ? `-${rep.district}` : ""}
                 {voteLabel ? ` · Voted ${voteLabel}` : ""}
@@ -160,6 +169,7 @@ function CompactRepRow({ rep }: { rep: RepresentativeWithVote }) {
   const repHref = `/representatives/${rep.slug || rep.bioguideId}`;
   const hasVote = rep.vote !== NO_VOTE_SENTINEL;
   const voteLabel = hasVote ? normalizeRepVote(rep.vote) : null;
+  const context = voteContext(rep);
 
   return (
     <div className="bg-card border-rule flex items-center gap-2 border p-2 text-xs">
@@ -175,6 +185,11 @@ function CompactRepRow({ rep }: { rep: RepresentativeWithVote }) {
             className={`ml-1.5 inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-[0.1em] uppercase ${voteBadgeClass(rep.vote)}`}
           >
             {voteLabel}
+          </span>
+        ) : null}
+        {context ? (
+          <span className="text-ink-muted mt-0.5 block whitespace-normal">
+            {context}
           </span>
         ) : null}
       </Link>

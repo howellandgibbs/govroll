@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GET } from "@/app/api/cron/compute-momentum/route";
 import { getTestPrisma } from "../db";
 import { seedBill } from "../fixtures";
 import { invokeCron } from "../invoke";
 
 describe("GET /api/cron/compute-momentum", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("rejects missing auth", async () => {
     const res = await invokeCron(GET, { auth: null });
     expect(res.status).toBe(401);
@@ -72,5 +76,76 @@ describe("GET /api/cron/compute-momentum", () => {
     expect(row?.momentumComputedAt?.getTime()).toBeGreaterThan(
       original.getTime(),
     );
+  });
+
+  it("closes a Congress's unfinished bills on the first run after it ends", async () => {
+    const db = getTestPrisma();
+    const bill = (currentStatus: string, momentumTier: string, n: number) =>
+      seedBill({
+        billId: `house_bill-${n}-119`,
+        billType: "house_bill",
+        currentStatus,
+        currentStatusDate: new Date("2026-12-10"),
+        latestActionDate: new Date("2026-12-10"),
+        momentumTier,
+        momentumScore: 30,
+      });
+    const bills = {
+      introduced: await bill("introduced", "ACTIVE", 1),
+      passedHouse: await bill("pass_over_house", "ADVANCING", 2),
+      blocked: await bill("prov_kill_cloturefailed", "STALLED", 3),
+      vetoed: await bill("prov_kill_veto", "DORMANT", 4),
+      withPresident: await bill("passed_bill", "ADVANCING", 5),
+      law: await bill("enacted_signed", "ENACTED", 6),
+      adopted: await bill("passed_simpleres", "ENACTED", 7),
+      tabled: await bill("fail_originating_house", "STALLED", 8),
+    };
+    const next = await seedBill({
+      billId: "house_bill-1-120",
+      billType: "house_bill",
+      congressNumber: 120,
+      momentumTier: "ACTIVE",
+      momentumScore: 30,
+    });
+    await db.bill.updateMany({
+      data: { momentumComputedAt: new Date("2027-01-03T16:30:00Z") },
+    });
+    const run = async (now: string) => {
+      vi.useFakeTimers({ now: new Date(now), toFake: ["Date"] });
+      // Too few for the routine pass to get to them.
+      const res = await invokeCron(GET, { search: { limit: "1" } });
+      return (await res.json()).result;
+    };
+    const tiers = async () => {
+      const rows = await db.bill.findMany({
+        select: { id: true, momentumTier: true, deathReason: true },
+      });
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      return Object.fromEntries(
+        Object.entries({ ...bills, next }).map(([name, b]) => [
+          name,
+          [byId.get(b.id)?.momentumTier, byId.get(b.id)?.deathReason],
+        ]),
+      );
+    };
+
+    expect((await run("2027-01-03T16:45:00Z")).closed).toBe(0);
+    expect((await run("2027-01-03T17:05:00Z")).closed).toBe(5);
+    const after = await tiers();
+    expect(after).toMatchObject({
+      introduced: ["DEAD", "CONGRESS_ENDED"],
+      passedHouse: ["DEAD", "CONGRESS_ENDED"],
+      blocked: ["DEAD", "CONGRESS_ENDED"],
+      vetoed: ["DEAD", "VETOED"],
+      withPresident: ["ADVANCING", null],
+      law: ["ENACTED", null],
+      adopted: ["ENACTED", null],
+      tabled: ["DEAD", null],
+      next: ["ACTIVE", null],
+    });
+    // Nothing left to close.
+    expect((await run("2027-01-03T18:05:00Z")).closed).toBe(0);
+    // The last of them, once the President's time is up.
+    expect((await run("2027-02-10T18:05:00Z")).closed).toBe(1);
   });
 });

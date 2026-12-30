@@ -172,7 +172,8 @@ export function parseVoteviewSenateIndex(
   });
 }
 
-/** Every Senate roll call of `year`'s session, from Voteview's index. */
+/** Every Senate roll call of the session that began in `year`, from Voteview's
+ *  index. */
 export async function fetchVoteviewSenateMenu(
   year: number,
 ): Promise<VoteviewMenuEntry[]> {
@@ -233,7 +234,6 @@ export function parseVoteviewRollCall(body: any): ParsedRollCall {
   return {
     chamber: "senate",
     congress,
-    year: Number(date.slice(0, 4)),
     rollCallNumber,
     // Date only: midnight, ET wall clock in UTC fields (see ParsedRollCall).
     votedAt: new Date(`${date}T00:00:00Z`),

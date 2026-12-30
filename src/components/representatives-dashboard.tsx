@@ -7,14 +7,14 @@ import { useAddress } from "@/hooks/use-address";
 import { AddressAutocomplete } from "@/components/address-autocomplete";
 import { RepPhoto } from "@/components/representatives/rep-photo";
 import {
-  partyLetter,
   chamberLabel,
-  nextElection,
+  partyLetter,
+  seatCode,
+  termLine,
 } from "@/lib/representative-utils";
 import {
   fetchRepsByAddress,
   repsByAddressQueryKey,
-  type RepByAddress,
 } from "@/lib/queries/representatives-client";
 
 /** "123 Main St, Springfield, IL 62704" → "Springfield, IL" */
@@ -27,19 +27,12 @@ function shortAddress(full: string): string {
   return state ? `${city}, ${state}` : city;
 }
 
-type Rep = RepByAddress;
-
 export function RepresentativesDashboard() {
   const { address, setUserAddress, isLoaded } = useAddress();
   const [editAddress, setEditAddress] = useState(false);
   const [inputAddr, setInputAddr] = useState("");
 
-  const {
-    data: reps = [],
-    isFetching,
-    isError,
-    refetch,
-  } = useQuery<Rep[]>({
+  const { data, isFetching, isError, refetch } = useQuery({
     queryKey: repsByAddressQueryKey(address),
     queryFn: ({ signal }) => fetchRepsByAddress(address, signal),
     enabled: isLoaded && !!address,
@@ -49,7 +42,7 @@ export function RepresentativesDashboard() {
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   });
-  const loading = isFetching && reps.length === 0;
+  const loading = isFetching && !data;
   const error = isError
     ? "Could not find representatives for this address."
     : "";
@@ -93,7 +86,9 @@ export function RepresentativesDashboard() {
               </button>
             </div>
             <p className="text-ink-muted mt-3 text-xs tracking-wide">
-              We don&apos;t store your address. It stays on your device.{" "}
+              We use your address only to find your district. It goes to our
+              server and to the services that look up addresses, and we
+              don&apos;t save it in our database.{" "}
               <Link
                 href="/privacy"
                 className="hover:text-ink underline underline-offset-2 transition-colors"
@@ -206,9 +201,9 @@ export function RepresentativesDashboard() {
 
       {/* Rep Cards — paper on rule hairlines with a sapphire left rule;
           party is a letter in an ink-ringed node, never a colour. */}
-      {!loading && !error && reps.length > 0 && (
+      {!loading && !error && data && (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          {reps.map((rep, i) => (
+          {data.reps.map((rep, i) => (
             <Link
               key={rep.bioguideId || i}
               href={`/representatives/${rep.slug || rep.bioguideId}`}
@@ -221,10 +216,9 @@ export function RepresentativesDashboard() {
                       initials when no photo exists. */}
                   <div className="border-ink bg-sand relative h-[46px] w-[46px] flex-shrink-0 overflow-hidden rounded-full border-[1.5px]">
                     <RepPhoto
-                      bioguideId={rep.bioguideId ?? null}
+                      bioguideId={rep.bioguideId}
                       firstName={rep.firstName}
                       lastName={rep.lastName}
-                      alt={rep.name}
                       imgClassName="object-[center_20%]"
                       fallbackClassName="text-sm font-extrabold"
                     />
@@ -245,12 +239,12 @@ export function RepresentativesDashboard() {
                       </span>
                     </div>
                     <p className="text-ink-muted mt-0.5 text-[12.5px] tabular-nums">
-                      {chamberLabel(rep.chamber)} · {rep.state}
-                      {rep.district ? `-${rep.district}` : ""}
+                      {chamberLabel(rep.chamber, rep.state)} ·{" "}
+                      {seatCode(rep.state, rep.district)}
                     </p>
 
-                    <p className="text-ink-muted mt-1.5 text-[12.5px] tabular-nums">
-                      Next election {nextElection(rep.termEnd, rep.chamber)}
+                    <p className="text-ink-muted mt-1.5 text-[12.5px] tabular-nums empty:hidden">
+                      {termLine(rep)}
                     </p>
                   </div>
                 </div>
@@ -281,6 +275,24 @@ export function RepresentativesDashboard() {
                 </button>
               )}
             </Link>
+          ))}
+          {/* Dashed and hollow, because there's nobody to show. */}
+          {data.vacancies.map((seat, i) => (
+            <div
+              key={`vacancy-${i}`}
+              className="border-hollow bg-paper border-[1.5px] border-dashed p-4"
+            >
+              <p className="text-ink text-base leading-snug font-bold">
+                Vacant seat
+              </p>
+              <p className="text-ink-muted mt-0.5 text-[12.5px] tabular-nums">
+                {chamberLabel(seat.chamber, seat.state)} ·{" "}
+                {seatCode(seat.state, seat.district)}
+              </p>
+              <p className="text-ink-muted mt-1.5 text-[12.5px]">
+                No one holds this seat in our current list of members.
+              </p>
+            </div>
           ))}
         </div>
       )}
