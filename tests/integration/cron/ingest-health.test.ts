@@ -342,7 +342,13 @@ describe("GET /api/cron/ingest-health", () => {
   describe("bill status after a vote on passage", () => {
     async function rollCall(
       billId: number,
-      opts: { yea: number; nay: number; hoursAgo: number; category?: string },
+      opts: {
+        yea: number;
+        nay: number;
+        hoursAgo: number;
+        category?: string;
+        rollCallNumber?: number;
+      },
     ) {
       // Stored as Eastern wall-clock time in UTC fields, as fetch-votes does.
       const castAt = new Date(Date.now() - opts.hoursAgo * 3_600_000);
@@ -360,7 +366,7 @@ describe("GET /api/cron/ingest-health", () => {
             representativeId: member.id,
             billId,
             vote,
-            rollCallNumber: 333,
+            rollCallNumber: opts.rollCallNumber ?? 333,
             chamber: "house",
             votedAt,
             category: opts.category ?? "passage",
@@ -439,7 +445,16 @@ describe("GET /api/cron/ingest-health", () => {
       const text =
         "On motion to suspend the rules and pass the bill Failed by the Yeas and Nays: (2/3 required): 3 - 2 (Roll no.";
 
-      // Roll 33 isn't roll 333, and neither is the vote on another day.
+      // Roll 33 isn't roll 333, and neither is the vote on another day. We hold
+      // roll 33 too: without it, the check for votes we never stored goes off
+      // as well whenever 30 hours ago is two UTC days back, from 00:00 to 06:00.
+      await rollCall(bill.id, {
+        yea: 1,
+        nay: 0,
+        hoursAgo: 30,
+        category: "procedural",
+        rollCallNumber: 33,
+      });
       await storeAction(bill.id, `${text} 33).`);
       await storeAction(bill.id, `${text} 333).`, 24 * 9);
       const before = await (await invokeCron(GET)).json();
