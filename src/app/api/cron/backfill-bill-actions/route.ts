@@ -60,11 +60,26 @@ import {
 export const maxDuration = 60;
 // No bill starts after this, though ones under way still finish.
 const TIMEOUT_MS = 55_000;
-// Bills read at once, as in backfill-bill-text. Congress.gov answers in 0.1s
-// for a bill somebody asked about lately but takes 4 to 12s for one nobody
-// has, and half the batch is usually those: one at a time, runs in Dec 2026
-// hit the deadline after 13 to 18 of their 20 bills.
-const CONCURRENCY = 3;
+// Bills a run reads, all at once. A run is nearly all waiting, because
+// Congress.gov takes seconds to put together an answer nobody has asked for in
+// the last half hour: at three bills a time, half the runs of late Dec 2026
+// went past the limit above.
+const BATCH_SIZE = 24;
+// How long a run waits for one bill, since it lasts as long as its slowest.
+// Most answers take under 10s, but one in a hundred isn't there after 45s. The
+// longer wait is for a bill that has moved, whose status is out of date until
+// it's read, and for one whose actions fill several pages, sent one by one.
+// Keep both under 48s: that's when the client gives up, and a bill it gave up
+// on counts as read.
+const WAIT_MS = 25_000;
+const LONG_WAIT_MS = 45_000;
+// A bill we stopped waiting for goes this much further back in the queue. It's
+// tried again within a day, not after every other live bill, and one that never
+// answers can't hold up the rest.
+const LATE_RETRY_HOURS = 24;
+// Time to check stored statuses again when the rules change, however long the
+// reads took.
+const RECHECK_MS = 20_000;
 // How long a bill can go without an action refresh before it re-enters
 // the pool. 6h is short enough that a chamber vote shows up the same
 // day, long enough that the ~5k live bills don't hammer congress.gov.
@@ -112,6 +127,7 @@ const BATCH_COLUMNS = {
   currentStatus: true,
   latestActionText: true,
   latestActionDate: true,
+  lastActionRefreshAt: true,
 } as const;
 
 /** A Congress's laws, or none if the list can't be read: it's an extra check,
@@ -125,6 +141,19 @@ async function readLawList(congress: number): Promise<string[]> {
       err instanceof Error ? err.message : err,
     );
     return [];
+  }
+}
+
+/** What `work` gives, or "late" if that takes longer than `ms`. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T | "late"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -142,7 +171,7 @@ export async function GET(request: Request) {
   // One API call per bill. Reconcile + Bill.update adds ~50ms, negligible.
   const limit = Math.min(
     30,
-    parseInt(url.searchParams.get("limit") ?? "20", 10),
+    parseInt(url.searchParams.get("limit") ?? String(BATCH_SIZE), 10),
   );
   const tiers = (url.searchParams.get("tiers") ?? "ACTIVE,ADVANCING,STALLED")
     .split(",")
@@ -180,6 +209,7 @@ export async function GET(request: Request) {
     currentStatus: string;
     latestActionText: string | null;
     latestActionDate: Date | null;
+    lastActionRefreshAt: Date | null;
   };
 
   // Law pass: bills on Congress.gov's own list of laws that we don't show as
@@ -214,7 +244,7 @@ export async function GET(request: Request) {
   const priorityLimit = Math.min(limit, 10);
   const priorityRows = await prisma.$queryRaw<BatchRow[]>`
     SELECT b.id, b."billId", b."billType", b."currentStatus",
-           b."latestActionText", b."latestActionDate"
+           b."latestActionText", b."latestActionDate", b."lastActionRefreshAt"
     FROM (
       SELECT rv."billId", rv.chamber, rv."rollCallNumber",
              MAX(rv."votedAt") AS "votedAt"
@@ -281,13 +311,19 @@ export async function GET(request: Request) {
       AND ${STATUS_CONTRADICTED}
     )`;
   const unreadRows = evidenceSlots
-    ? await prisma.$queryRaw<(BatchRow & { urgent: boolean })[]>`
+    ? await prisma.$queryRaw<
+        (BatchRow & { urgent: boolean; moved: boolean })[]
+      >`
         SELECT b.id, b."billId", b."billType", b."currentStatus",
                b."latestActionText", b."latestActionDate",
+               b."lastActionRefreshAt",
                (
                  b."latestActionDate" >= ${unreadActionSince}
                  AND ${REACHED_PRESIDENT}
-               ) AS urgent
+               ) AS urgent,
+               (
+                 b."currentStatus" <> 'introduced' OR ${STATUS_CONTRADICTED}
+               ) AS moved
         FROM "Bill" b
         WHERE NOT ${STATUS_SETTLED}
           AND ${LATEST_ACTION_UNREAD}
@@ -302,7 +338,7 @@ export async function GET(request: Request) {
           ${voteIds.length ? Prisma.sql`AND b.id NOT IN (${Prisma.join(voteIds)})` : Prisma.empty}
         ORDER BY
           urgent DESC,
-          (b."currentStatus" <> 'introduced' OR ${STATUS_CONTRADICTED}) DESC,
+          moved DESC,
           b."congressNumber" DESC NULLS LAST,
           b."latestActionDate" DESC
         LIMIT ${evidenceSlots};
@@ -338,7 +374,7 @@ export async function GET(request: Request) {
   // Routine pass: bills due for refresh, ordered by NULLS-FIRST and
   // newest-status first. Excludes anything already in the priority
   // batch to avoid double-processing.
-  const routineRows: BatchRow[] = remainingSlots
+  const routineRows = remainingSlots
     ? await prisma.bill.findMany({
         where: {
           momentumTier: { in: tiers },
@@ -353,7 +389,7 @@ export async function GET(request: Request) {
           { lastActionRefreshAt: { sort: "asc", nulls: "first" } },
           { currentStatusDate: "desc" },
         ],
-        select: BATCH_COLUMNS,
+        select: { ...BATCH_COLUMNS, _count: { select: { actions: true } } },
         take: remainingSlots,
       })
     : [];
@@ -365,14 +401,25 @@ export async function GET(request: Request) {
     ...routineRows,
   ];
 
+  const waitLonger = new Set(
+    [
+      ...priorityRows,
+      ...evidenceRows.filter((r) => r.moved),
+      ...lawRows,
+      // Congress.gov sends 250 actions a page.
+      ...routineRows.filter((r) => r._count.actions > 200),
+    ].map((r) => r.id),
+  );
+
   let processed = 0;
+  let unanswered = 0;
   let statusesReconciled = 0;
   let latestActionUpdated = 0;
   let timedOut = false;
   let quotaExhausted = false;
   const errors: Array<{ billId: string; error: string }> = [];
 
-  await runWithConcurrency(batch, CONCURRENCY, async (b) => {
+  await runWithConcurrency(batch, BATCH_SIZE, async (b) => {
     if (quotaExhausted) return;
     if (Date.now() >= deadline) {
       timedOut = true;
@@ -389,13 +436,26 @@ export async function GET(request: Request) {
         });
         return;
       }
-      const actions = await fetchBillActions(
-        parsed.congress,
-        parsed.apiBillType,
-        parsed.billNumber,
+      const actions = await within(
+        waitLonger.has(b.id) ? LONG_WAIT_MS : WAIT_MS,
+        fetchBillActions(
+          parsed.congress,
+          parsed.apiBillType,
+          parsed.billNumber,
+        ),
       );
+      if (actions === "late") {
+        const lastTurn = b.lastActionRefreshAt ?? archiveCutoff;
+        const later = lastTurn.getTime() + LATE_RETRY_HOURS * 60 * 60 * 1000;
+        await prisma.bill.update({
+          where: { id: b.id },
+          data: { lastActionRefreshAt: new Date(Math.min(later, Date.now())) },
+        });
+        unanswered++;
+        return;
+      }
 
-      // Stamp refresh-attempted clock no matter what — we're trying to
+      // Stamp refresh-attempted clock whatever the answer — we're trying to
       // *drain the queue*, not just record successes. A bill that has
       // no congress.gov actions yet shouldn't monopolize the next ten
       // runs as a NULL-first head-of-queue.
@@ -551,12 +611,12 @@ export async function GET(request: Request) {
   });
 
   // Reading bills only corrects the ones we read. When the rules themselves
-  // change, this works out every stored status again, once, in whatever time
-  // the batch left; the next run carries on where it stops. The batch above is
-  // done by now, so a failure here is reported and doesn't fail the run.
+  // change, this works out every stored status again, once; if its time runs
+  // out, the next run carries on where it stopped. The batch above is done by
+  // now, so a failure here is reported and doesn't fail the run.
   let recheck = { checked: 0, corrected: 0 };
   try {
-    recheck = await recheckStatuses(prisma, deadline);
+    recheck = await recheckStatuses(prisma, Date.now() + RECHECK_MS);
   } catch (err) {
     await reportError(err, {
       route: "GET /api/cron/backfill-bill-actions",
@@ -589,6 +649,7 @@ export async function GET(request: Request) {
         ok: false,
         error: "congress_quota_exhausted",
         processed,
+        unanswered,
         statusesReconciled,
         latestActionUpdated,
         errorCount: errors.length,
@@ -609,6 +670,7 @@ export async function GET(request: Request) {
   return NextResponse.json({
     ok: true,
     processed,
+    unanswered,
     priorityProcessed: priorityRows.length,
     evidenceProcessed: evidenceRows.length,
     lawsProcessed: lawRows.length,
