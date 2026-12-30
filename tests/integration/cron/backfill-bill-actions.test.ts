@@ -801,6 +801,41 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       expect(body.recheckCorrected).toBe(0);
     });
 
+    it("has time for it however long the reads took", async () => {
+      const db = getTestPrisma();
+      await seedBill({
+        billId: "house_bill-62-119",
+        billType: "house_bill",
+        momentumTier: "ACTIVE",
+      });
+      const tabled = await seedBill({
+        billId: "house_resolution-539-119",
+        billType: "house_resolution",
+        currentStatus: "passed_simpleres",
+        momentumTier: "ENACTED",
+      });
+      await db.billAction.createMany({
+        data: [
+          row(tabled.id, "2025-06-24", "Submitted in House"),
+          row(tabled.id, "2025-09-03", "Laid on the table."),
+        ],
+      });
+      server.use(
+        http.get("https://api.congress.gov/v3/bill/119/hr/62/actions", () => {
+          vi.setSystemTime(Date.now() + 60_000);
+          return HttpResponse.json({ actions: [INTRODUCED] });
+        }),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.processed).toBe(1);
+      expect(body.recheckCorrected).toBe(1);
+      const after = await db.bill.findUniqueOrThrow({
+        where: { id: tabled.id },
+      });
+      expect(after.currentStatus).toBe("fail_originating_house");
+    });
+
     it("goes on from where it stopped when time runs out", async () => {
       const db = getTestPrisma();
       for (const congress of [119, 118, 117]) {
@@ -1705,8 +1740,8 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       }
     }
 
-    it("has three requests open at most, and reads every bill", async () => {
-      await seedLiveBills(8);
+    it("reads a whole run's bills at once", async () => {
+      await seedLiveBills(30);
       let open = 0;
       let peak = 0;
       server.use(
@@ -1719,14 +1754,14 @@ describe("GET /api/cron/backfill-bill-actions", () => {
       );
 
       const body = await (await invokeCron(GET)).json();
-      expect(body.processed).toBe(8);
+      expect(body.processed).toBe(24);
       expect(body.timedOut).toBe(false);
-      expect(peak).toBe(3);
-      expect(await getTestPrisma().billAction.count()).toBe(8);
+      expect(peak).toBe(24);
+      expect(await getTestPrisma().billAction.count()).toBe(24);
     });
 
     it("starts no more bills once its time is up", async () => {
-      await seedLiveBills(8);
+      await seedLiveBills(30);
       server.use(
         http.get(ANY_ACTIONS_URL, async () => {
           await delay(30);
@@ -1735,19 +1770,21 @@ describe("GET /api/cron/backfill-bill-actions", () => {
         }),
       );
 
-      const body = await (await invokeCron(GET)).json();
+      const body = await (
+        await invokeCron(GET, { search: { limit: 30 } })
+      ).json();
       expect(body.timedOut).toBe(true);
-      // The three under way when time ran out still finish.
-      expect(body.processed).toBe(3);
+      // The twenty-four under way when time ran out still finish.
+      expect(body.processed).toBe(24);
       expect(
         await getTestPrisma().bill.count({
           where: { lastActionRefreshAt: null },
         }),
-      ).toBe(5);
+      ).toBe(6);
     });
 
     it("starts no more bills once Congress.gov's quota is spent", async () => {
-      await seedLiveBills(8);
+      await seedLiveBills(30);
       let calls = 0;
       server.use(
         http.get(ANY_ACTIONS_URL, () => {
@@ -1759,14 +1796,109 @@ describe("GET /api/cron/backfill-bill-actions", () => {
         }),
       );
 
-      const res = await invokeCron(GET);
+      const res = await invokeCron(GET, { search: { limit: 30 } });
       expect(res.status).toBe(503);
-      expect(calls).toBeLessThanOrEqual(3);
+      expect(calls).toBeLessThanOrEqual(24);
       expect(
         await getTestPrisma().bill.count({
           where: { lastActionRefreshAt: null },
         }),
-      ).toBe(8);
+      ).toBe(30);
+    });
+
+    it("waits longer for a bill with news or pages of actions", async () => {
+      const db = getTestPrisma();
+      // Timers too, so the test can skip ahead. They still keep time.
+      vi.useFakeTimers({
+        now: Date.now(),
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+        shouldAdvanceTime: true,
+      });
+      const DAY_MS = 24 * 3_600_000;
+      const daysAgo = (days: number) => new Date(Date.now() - days * DAY_MS);
+      const due = (number: number, lastActionRefreshAt?: Date) =>
+        seedBill({
+          billId: `house_bill-${number}-119`,
+          billType: "house_bill",
+          momentumTier: "ACTIVE",
+          lastActionRefreshAt,
+        });
+      const quick = await due(601, daysAgo(10));
+      const slow = await due(602, daysAgo(10));
+      const neverRead = await due(603);
+      const readToday = await due(604, daysAgo(0.5));
+      const moved = await seedBill({
+        billId: "house_bill-605-119",
+        billType: "house_bill",
+        currentStatus: "pass_over_house",
+        momentumTier: "DEAD",
+        latestActionText: RECEIVED.text,
+        latestActionDate: new Date(RECEIVED.actionDate),
+      });
+      const voted = await seedPassedButStale();
+      const long = await due(606, daysAgo(10));
+      await db.billAction.createMany({
+        data: Array.from({ length: 201 }, (_, i) => ({
+          billId: long.id,
+          actionDate: new Date("2026-06-11"),
+          text: `Amendment ${i} offered.`,
+        })),
+      });
+
+      // Congress.gov answers each one when the test says so.
+      const answer: Record<string, () => void> = {};
+      server.use(
+        http.get(ANY_ACTIONS_URL, async ({ params }) => {
+          await new Promise<void>((resolve) => {
+            answer[String(params.number)] = resolve;
+          });
+          return HttpResponse.json({ actions: [RECEIVED, INTRODUCED] });
+        }),
+      );
+      const run = invokeCron(GET);
+      await vi.waitFor(() => expect(Object.keys(answer)).toHaveLength(7), {
+        timeout: 10_000,
+      });
+      const askedAt = Date.now();
+      answer[601]();
+      await vi.advanceTimersByTimeAsync(30_000);
+      for (const number of [185, 605, 606]) answer[number]();
+      const body = await (await run).json();
+      expect(body).toMatchObject({ processed: 4, unanswered: 3 });
+      expect(Date.now() - askedAt).toBeLessThan(40_000);
+
+      // Too late to count.
+      for (const number of [602, 603, 604]) answer[number]();
+      const after = async (bill: { id: number }) =>
+        db.bill.findUniqueOrThrow({
+          where: { id: bill.id },
+          select: {
+            lastActionRefreshAt: true,
+            _count: { select: { actions: true } },
+          },
+        });
+      for (const [bill, actions] of [
+        [quick, 2],
+        [moved, 2],
+        [voted, 2],
+        [long, 203],
+      ] as const) {
+        const read = await after(bill);
+        expect(read._count.actions).toBe(actions);
+        expect(+read.lastActionRefreshAt!).toBeGreaterThanOrEqual(askedAt);
+      }
+      // A day further back in the queue, which is still ahead of most bills.
+      expect(await after(slow)).toEqual({
+        lastActionRefreshAt: new Date(+slow.lastActionRefreshAt! + DAY_MS),
+        _count: { actions: 0 },
+      });
+      const next = await after(neverRead);
+      expect(+next.lastActionRefreshAt!).toBeGreaterThan(+daysAgo(30));
+      expect(+next.lastActionRefreshAt!).toBeLessThan(+daysAgo(28));
+      // Never past now, or it would wait longer than the others.
+      const today = await after(readToday);
+      expect(+today.lastActionRefreshAt!).toBeGreaterThanOrEqual(askedAt);
+      expect(+today.lastActionRefreshAt!).toBeLessThanOrEqual(Date.now());
     });
   });
 
