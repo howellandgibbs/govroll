@@ -103,6 +103,12 @@ const SENATE_ACTING =
   "\\msenat(e|ors?)\\M|^read twice|\\mS\\. ?Hrg\\.|^committee on .*(hearings held|ordered to be reported)|^returned to the calendar";
 const HOUSE_ACTING =
   "\\mhouse\\M|\\mH\\. ?Rept\\.|^referred to the subcommittee on|^(sub)?committee (hearings|consideration)|^ordered to be reported|^placed on the union calendar";
+// A chamber turning its own bill down or setting it aside, in the words
+// failure() in bill-events reads. S. 9 went quiet before we first read action
+// histories: the Senate refused to take it up in March 2025, and in December
+// 2026 its page still said "Introduced".
+const DEFEAT_EVIDENCE =
+  "^on motion to table( the (measure|resolution|bill))? agreed to|^laid on the table|\\mis laid on the table|\\mbe laid on the table\\. agreed to|^indefinitely postponed|\\mcloture\\M.*\\mnot invoked";
 
 /** Its latest action is the end of the road: with the President, signed,
  *  vetoed or law. */
@@ -117,6 +123,7 @@ export const STATUS_CONTRADICTED = Prisma.sql`(
     b."currentStatus" IN ('introduced', 'reported')
     AND (
       b."latestActionText" ~* ${PASSAGE_EVIDENCE}
+      OR b."latestActionText" ~* ${DEFEAT_EVIDENCE}
       OR (b."billType" LIKE 'house%' AND b."latestActionText" ~* ${SENATE_ACTING})
       OR (b."billType" LIKE 'senate%' AND b."latestActionText" ~* ${HOUSE_ACTING})
     )

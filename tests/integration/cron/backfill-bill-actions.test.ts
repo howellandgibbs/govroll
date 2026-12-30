@@ -63,11 +63,13 @@ async function seedPassedButStale() {
   return bill;
 }
 
-/** Set the clock to today at `hour` UTC. Only Date is faked: the database
- *  client and MSW need real timers. */
+/** Set the clock to `hour` UTC on a day in December 2026: most bills here are
+ *  the 119th Congress's, and the job treats those of the sitting Congress
+ *  differently. Only Date is faked: the database client and MSW need real
+ *  timers. */
 function setHour(hour: number) {
-  const now = new Date();
-  now.setUTCHours(hour, 0, 20, 0);
+  const now = new Date("2026-12-15T00:00:20Z");
+  now.setUTCHours(hour);
   vi.useFakeTimers({ now, toFake: ["Date"] });
 }
 
@@ -1519,6 +1521,111 @@ describe("GET /api/cron/backfill-bill-actions", () => {
         where: { id: bill.id },
       });
       expect(after.currentStatus).toBe(status);
+    },
+  );
+
+  it.each([
+    {
+      billId: "house_resolution-539-119",
+      latest:
+        "On motion to table Agreed to by the Yeas and Nays: 215 - 207, 2 Present (Roll no. 223).",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "house_resolution-598-119",
+      latest:
+        "Pursuant to the provisions of H. Res. 672, H. Res. 598 is laid on the table.",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "senate_joint_resolution-89-119",
+      latest:
+        "Indefinitely postponed by Senate by Unanimous Consent. (consideration: CR S8395)",
+      status: "fail_originating_senate",
+    },
+    {
+      billId: "senate_bill-9-119",
+      latest:
+        "Cloture on the motion to proceed to the measure not invoked in Senate by Yea-Nay Vote. 51 - 45. Record Vote Number: 100. (CR S1455-1456)",
+      status: "prov_kill_cloturefailed",
+    },
+    {
+      billId: "house_resolution-1430-119",
+      latest: "Laid on the table.",
+      status: "fail_originating_house",
+    },
+    {
+      billId: "house_resolution-1377-119",
+      latest:
+        "UNANIMOUS CONSENT REQUEST - Mr. Steil asked unanimous consent that H. Res. 1377 be laid on the table. Agreed to without objection.",
+      before: "Laid on the table.",
+      status: "fail_originating_house",
+    },
+  ])(
+    "evidence pass reads a bill its own chamber turned down long ago: $billId",
+    async ({ billId, latest, before, status }) => {
+      const [billType, number] = billId.split("-");
+      const bill = await seedBill({
+        billId,
+        billType,
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: latest,
+        latestActionDate: new Date("2025-03-03"),
+      });
+      const code = {
+        house_resolution: "hres",
+        senate_joint_resolution: "sjres",
+        senate_bill: "s",
+      }[billType];
+      const chamber = billType.startsWith("senate")
+        ? "Senate"
+        : "House floor actions";
+      server.use(
+        http.get(
+          `https://api.congress.gov/v3/bill/119/${code}/${number}/actions`,
+          () =>
+            HttpResponse.json({
+              actions: [latest, ...(before ? [before] : [])].map((text) =>
+                action("2025-03-03", text, chamber),
+              ),
+            }),
+        ),
+      );
+
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(1);
+      const after = await getTestPrisma().bill.findUniqueOrThrow({
+        where: { id: bill.id },
+      });
+      expect(after.currentStatus).toBe(status);
+    },
+  );
+
+  it.each([
+    {
+      billId: "house_bill-2312-119",
+      latest:
+        "POSTPONED PROCEEDINGS - Pursuant to clause 1(c) of rule XIX, the Chair announced that further proceedings on H.R. 2312 is postponed.",
+    },
+    {
+      billId: "senate_bill-4344-119",
+      latest:
+        "Cloture motion on the motion to proceed withdrawn by unanimous consent in Senate. (CR  S2249)",
+    },
+  ])(
+    "evidence pass ignores a vote that was only put off: $billId",
+    async ({ billId, latest }) => {
+      await seedBill({
+        billId,
+        billType: billId.split("-")[0],
+        currentStatus: "introduced",
+        momentumTier: "DEAD",
+        latestActionText: latest,
+        latestActionDate: new Date("2026-01-13"),
+      });
+      const body = await (await invokeCron(GET)).json();
+      expect(body.evidenceProcessed).toBe(0);
     },
   );
 

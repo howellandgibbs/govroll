@@ -13,9 +13,17 @@ export const defaultHandlers = [
     () => HttpResponse.json([]),
   ),
 
-  // Roll-call votes (fetch-votes): no House roll published, no Senate votes.
-  http.get("https://clerk.house.gov/evs/*", () =>
-    HttpResponse.text("", { status: 404 }),
+  // Roll-call votes (fetch-votes): each session of the House has opened with
+  // its quorum call and voted on nothing since; no Senate votes.
+  http.get("https://clerk.house.gov/evs/:year/:file", ({ params }) =>
+    params.file === "roll001.xml"
+      ? HttpResponse.text(
+          `<rollcall-vote><vote-metadata><congress>119</congress><rollcall-num>1</rollcall-num><legis-num>QUORUM</legis-num><vote-question>Call of the House</vote-question><action-date>3-Jan-${params.year}</action-date></vote-metadata></rollcall-vote>`,
+        )
+      : HttpResponse.text(
+          "The vote file could not be read. Please try again later.",
+          { status: 500 },
+        ),
   ),
   http.get("https://www.senate.gov/legislative/LIS/roll_call_lists/*", () =>
     HttpResponse.text("", { status: 404 }),

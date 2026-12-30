@@ -6,7 +6,7 @@ import { reportError } from "@/lib/error-reporting";
 import { CRON_JOBS, TICK_ROW } from "@/lib/cron-schedule";
 import {
   evaluateIngestHealth,
-  evaluateSenateVotes,
+  evaluateRollCalls,
   evaluateScheduler,
   evaluateCronJobs,
   evaluateCronBudget,
@@ -16,8 +16,8 @@ import {
   CONTENT_LAG_LOOKBACK_DAYS,
   CURSOR_STALE_HOURS,
   BACKFILL_STALE_HOURS,
-  SENATE_VOTE_LOOKBACK_DAYS,
-  SENATE_VOTE_MATCH_DAYS,
+  ROLL_CALL_LOOKBACK_DAYS,
+  ROLL_CALL_MATCH_DAYS,
   PRE_PASSAGE_STATUSES,
   PASSAGE_VOTE_CATEGORIES,
   STATUS_LAG_LOOKBACK_DAYS,
@@ -39,6 +39,12 @@ import {
 
 const MS_PER_DAY = 86_400_000;
 
+/** Action text that names a roll call: the Senate's, then the House's. */
+const NAMES_ROLL_CALL = [
+  { contains: "Record Vote Number" },
+  { contains: "(Roll no.", mode: "insensitive" },
+] satisfies Prisma.StringFilter[];
+
 /**
  * GET /api/cron/ingest-health
  *
@@ -48,9 +54,9 @@ const MS_PER_DAY = 86_400_000;
  * quota-blocked — a SILENT zero-progress run (the #139 class), and a vote
  * source that answers but has stopped publishing. None surfaces as a failed
  * request, so this watchdog inspects the durable evidence instead: cursor
- * `updatedAt`, backfill progress stamps, and Senate roll calls Congress.gov
- * recorded that RepresentativeVote lacks. See lib/ingest-health for why those
- * signals are weekend- and recess-proof.
+ * `updatedAt`, backfill progress stamps, and roll calls Congress.gov recorded
+ * that RepresentativeVote lacks. See lib/ingest-health for why those signals
+ * are weekend- and recess-proof.
  *
  * It also checks the scheduler (the 5-minute /api/cron/tick and each job's
  * CronJob row, plus the fleet's month-to-date Cloud Run time) and the outcome
@@ -85,7 +91,7 @@ export async function GET(request: Request) {
   try {
     const now = new Date();
     const actionsSince = new Date(
-      now.getTime() - SENATE_VOTE_LOOKBACK_DAYS * MS_PER_DAY,
+      now.getTime() - ROLL_CALL_LOOKBACK_DAYS * MS_PER_DAY,
     );
     const statusLagSince = new Date(
       now.getTime() - STATUS_LAG_LOOKBACK_DAYS * MS_PER_DAY,
@@ -96,7 +102,7 @@ export async function GET(request: Request) {
       metaBacklog,
       latestActions,
       actionHistory,
-      senateRollCalls,
+      rollCalls,
       cronRows,
       passageVotes,
       unreadActions,
@@ -117,14 +123,14 @@ export async function GET(request: Request) {
           ],
         },
       }),
-      // Senate roll calls Congress.gov has recorded, read from action text the
+      // Roll calls Congress.gov has recorded, read from action text the
       // pipeline already stores — no Congress.gov calls of our own. A bill's
       // latest action is current (fetch-bills, every 3h) but holds one vote;
       // its action history holds them all but is re-fetched only now and then.
       prisma.bill.findMany({
         where: {
           latestActionDate: { gte: actionsSince },
-          latestActionText: { contains: "Record Vote Number" },
+          OR: NAMES_ROLL_CALL.map((latestActionText) => ({ latestActionText })),
         },
         select: {
           billId: true,
@@ -135,7 +141,7 @@ export async function GET(request: Request) {
       prisma.billAction.findMany({
         where: {
           actionDate: { gte: actionsSince },
-          text: { contains: "Record Vote Number" },
+          OR: NAMES_ROLL_CALL.map((text) => ({ text })),
         },
         select: {
           actionDate: true,
@@ -143,15 +149,15 @@ export async function GET(request: Request) {
           bill: { select: { billId: true } },
         },
       }),
-      // One row per stored Senate roll call. Served by the (chamber, votedAt)
-      // index; chamber is stored lowercase.
+      // One row per stored roll call. Served by the (chamber, votedAt) index;
+      // chamber is stored lowercase.
       prisma.representativeVote.groupBy({
-        by: ["rollCallNumber", "votedAt"],
+        by: ["chamber", "rollCallNumber", "votedAt"],
         where: {
-          chamber: "senate",
+          chamber: { in: ["house", "senate"] },
           votedAt: {
             gte: new Date(
-              actionsSince.getTime() - SENATE_VOTE_MATCH_DAYS * MS_PER_DAY,
+              actionsSince.getTime() - ROLL_CALL_MATCH_DAYS * MS_PER_DAY,
             ),
           },
         },
@@ -259,9 +265,9 @@ export async function GET(request: Request) {
         text: a.text,
       })),
     ];
-    const stored = senateRollCalls.flatMap((r) =>
-      r.rollCallNumber != null && r.votedAt
-        ? [{ rollCallNumber: r.rollCallNumber, votedAt: r.votedAt }]
+    const stored = rollCalls.flatMap(({ chamber, rollCallNumber, votedAt }) =>
+      chamber && rollCallNumber != null && votedAt
+        ? [{ chamber, rollCallNumber, votedAt }]
         : [],
     );
 
@@ -279,7 +285,8 @@ export async function GET(request: Request) {
 
     const breaches = [
       ...evaluateIngestHealth({ now, cursors, backfills }),
-      ...evaluateSenateVotes({ now, actions, stored }),
+      ...evaluateRollCalls("house", { now, actions, stored }),
+      ...evaluateRollCalls("senate", { now, actions, stored }),
       ...evaluateScheduler(now, tick?.lastStartedAt ?? null),
       ...evaluateCronJobs(now, jobs),
       ...evaluateCronBudget(

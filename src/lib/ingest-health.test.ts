@@ -10,11 +10,11 @@ import {
   evaluateCronJobs,
   evaluateIngestHealth,
   evaluateScheduler,
-  evaluateSenateVotes,
+  evaluateRollCalls,
   evaluateUnreadActions,
   jobStaleLimitHours,
   rollCallPassed,
-  senateRollCallNumber,
+  rollCallNumberIn,
   type BillContentSignal,
   type CronJobSignal,
   type PassageVoteSignal,
@@ -182,54 +182,73 @@ describe("evaluateIngestHealth", () => {
   });
 });
 
-describe("senateRollCallNumber", () => {
+describe("rollCallNumberIn", () => {
   it("reads the vote number from a Senate roll-call action", () => {
     expect(
-      senateRollCallNumber(
+      rollCallNumberIn(
         "Cloture on the motion to proceed to the measure not invoked in Senate by Yea-Nay Vote. 53 - 46. Record Vote Number: 253. (CR S5199)",
+        "senate",
       ),
     ).toBe(253);
     expect(
-      senateRollCallNumber(
+      rollCallNumberIn(
         "Passed Senate with an amendment by Yea-Nay Vote. 68 - 30. Record Vote Number: 12.",
+        "senate",
       ),
     ).toBe(12);
+  });
+
+  it("reads the vote number from a House roll-call action", () => {
+    expect(
+      rollCallNumberIn(
+        "On passage Passed by the Yeas and Nays: 220 - 210 (Roll no. 456).",
+        "house",
+      ),
+    ).toBe(456);
+    // H.R. 7148, one of three written with a capital in the 119th.
+    expect(
+      rollCallNumberIn(
+        "On passage Passed by the Yeas and Nays: 341 - 88 (Roll No. 45). (text of amendment in the nature of a substitute: CR H1193-1297)",
+        "house",
+      ),
+    ).toBe(45);
   });
 
   it("ignores a motion to reconsider that only cites an earlier vote", () => {
     // Cited up to weeks after the vote itself, so it can't date one.
     expect(
-      senateRollCallNumber(
+      rollCallNumberIn(
         "Motion by Senator Thune to reconsider the vote (Record Vote No. 38) by which cloture was not invoked on the motion to proceed to the measure entered in Senate.",
+        "senate",
       ),
     ).toBeNull();
   });
 
-  it("ignores House roll calls and votes without a roll call", () => {
-    expect(
-      senateRollCallNumber(
-        "On passage Passed by the Yeas and Nays: 220 - 210 (Roll no. 456).",
-      ),
-    ).toBeNull();
-    expect(
-      senateRollCallNumber(
-        "Passed Senate without amendment by Unanimous Consent.",
-      ),
-    ).toBeNull();
-    expect(
-      senateRollCallNumber("Message on Senate action sent to the House."),
-    ).toBeNull();
+  it.each([
+    [
+      "house",
+      "Passed Senate by Yea-Nay Vote. 68 - 30. Record Vote Number: 12.",
+    ],
+    [
+      "senate",
+      "On passage Passed by the Yeas and Nays: 220 - 210 (Roll no. 456).",
+    ],
+    ["senate", "Passed Senate without amendment by Unanimous Consent."],
+    ["house", "On passage Passed without objection."],
+    ["senate", "Message on Senate action sent to the House."],
+  ] as const)("finds no %s roll call in %j", (chamber, text) => {
+    expect(rollCallNumberIn(text, chamber)).toBeNull();
   });
 });
 
-describe("evaluateSenateVotes", () => {
+describe("evaluateRollCalls", () => {
   // Congress.gov dates an action to the day; fetch-bills stores UTC midnight.
   const day = (iso: string) => new Date(`${iso}T00:00:00Z`);
   const cloture = (n: number) =>
     `Cloture on the motion to proceed to the measure not invoked in Senate by Yea-Nay Vote. 47 - 52. Record Vote Number: ${n}.`;
 
   it("flags a roll call Congress.gov recorded that still isn't stored", () => {
-    const breaches = evaluateSenateVotes({
+    const breaches = evaluateRollCalls("senate", {
       now: NOW,
       actions: [
         {
@@ -264,14 +283,40 @@ describe("evaluateSenateVotes", () => {
       stored: [],
     };
     const at = (iso: string) =>
-      evaluateSenateVotes({ ...input, now: new Date(iso) });
+      evaluateRollCalls("senate", { ...input, now: new Date(iso) });
     expect(at("2026-06-13T20:00:00Z")).toEqual([]);
     expect(at("2026-06-14T12:00:00Z")).toEqual([]);
     expect(at("2026-06-14T13:00:00Z")).toHaveLength(1);
   });
 
+  it("flags a House vote sooner: the Clerk posts it within minutes", () => {
+    const input = {
+      actions: [
+        {
+          billId: "house_resolution-5-120",
+          actionDate: day("2026-06-12"),
+          text: "On agreeing to the resolution Agreed to by the Yeas and Nays: 217 - 211 (Roll no. 6).",
+        },
+      ],
+      stored: [],
+    };
+    const at = (iso: string) =>
+      evaluateRollCalls("house", { ...input, now: new Date(iso) });
+    // 24h past the end of that day, which is 06-13 00:00 UTC.
+    expect(at("2026-06-14T00:00:00Z")).toEqual([]);
+    const breaches = at("2026-06-14T01:00:00Z");
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0].pipeline).toBe("fetch-votes-house");
+    expect(breaches[0].detail).toContain(
+      "1 House roll call Congress.gov recorded still not stored 24h",
+    );
+    expect(breaches[0].detail).toContain(
+      "#6 on 2026-06-12 (house_resolution-5-120)",
+    );
+  });
+
   it("matches a stored roll call by number within days of the vote", () => {
-    const breaches = evaluateSenateVotes({
+    const breaches = evaluateRollCalls("senate", {
       now: NOW,
       actions: [
         {
@@ -282,14 +327,18 @@ describe("evaluateSenateVotes", () => {
       ],
       // senate.gov times a vote (ET wall clock); Voteview dates it at midnight.
       stored: [
-        { rollCallNumber: 180, votedAt: new Date("2026-06-11T18:42:00Z") },
+        {
+          chamber: "senate",
+          rollCallNumber: 180,
+          votedAt: new Date("2026-06-11T18:42:00Z"),
+        },
       ],
     });
     expect(breaches).toEqual([]);
   });
 
-  it("doesn't count a same-numbered vote from another session as stored", () => {
-    const breaches = evaluateSenateVotes({
+  it("doesn't count another session's or chamber's vote of that number as stored", () => {
+    const breaches = evaluateRollCalls("senate", {
       now: NOW,
       actions: [
         {
@@ -299,8 +348,10 @@ describe("evaluateSenateVotes", () => {
         },
       ],
       stored: [
-        { rollCallNumber: 180, votedAt: day("2025-06-10") },
-        { rollCallNumber: 179, votedAt: day("2026-06-11") },
+        { chamber: "senate", rollCallNumber: 180, votedAt: day("2025-06-10") },
+        { chamber: "senate", rollCallNumber: 179, votedAt: day("2026-06-11") },
+        // The House's 180th, that very day.
+        { chamber: "house", rollCallNumber: 180, votedAt: day("2026-06-11") },
       ],
     });
     expect(breaches).toHaveLength(1);
@@ -310,7 +361,7 @@ describe("evaluateSenateVotes", () => {
     // The Senate left town after its 06-10 vote, which is stored. An earlier
     // vote went unstored, but it's past the lookback — a backfill job by now,
     // not a live stall, and it mustn't page for the rest of the recess.
-    const breaches = evaluateSenateVotes({
+    const breaches = evaluateRollCalls("senate", {
       now: NOW,
       actions: [
         {
@@ -324,13 +375,15 @@ describe("evaluateSenateVotes", () => {
           text: cloture(170),
         },
       ],
-      stored: [{ rollCallNumber: 175, votedAt: day("2026-06-10") }],
+      stored: [
+        { chamber: "senate", rollCallNumber: 175, votedAt: day("2026-06-10") },
+      ],
     });
     expect(breaches).toEqual([]);
   });
 
   it("names each missing roll call once, oldest first, then counts the rest", () => {
-    const breaches = evaluateSenateVotes({
+    const breaches = evaluateRollCalls("senate", {
       now: NOW,
       actions: [
         // A bill's latest action and its action history name the same vote.
