@@ -68,7 +68,6 @@ export function CongressStatus() {
     },
     enabled: open,
     staleTime: 6 * 60 * 60 * 1000,
-    gcTime: 24 * 60 * 60 * 1000,
   });
 
   const resolved = resolveOverall(query.data);
